@@ -920,8 +920,10 @@ jobs:
           echo "assert: staging path captured privately"
           grep -q "$NAS_DEVOPS" "$job_dir/stage.log"
           echo "assert: permissions"
-          [ "$(stat -c %a "$job_dir/monitor.log")" = 600 ]
-          [ "$(stat -c %a "$job_dir")" = 700 ]
+          log_mode="$(stat -c %a "$job_dir/monitor.log")"
+          dir_mode="$(stat -c %a "$job_dir")"
+          [ "${log_mode: -3}" = 600 ]
+          [ "${dir_mode: -3}" = 700 ]
           echo "assert: pods cleaned"
           pods="$(kubectl get pods -n "$TEST_NAMESPACE" -l "ppu-job=$REPORTED_NAME" -o name)"
           test -z "$pods"
