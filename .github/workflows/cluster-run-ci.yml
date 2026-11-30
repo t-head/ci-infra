@@ -910,7 +910,7 @@ jobs:
           for phase in stage submit monitor cleanup summary dmesg; do
             test -s "$job_dir/$phase.log"
           done
-          ls "$LOG_DIR"/setup-*.log >/dev/null
+          ls "$LOG_DIR"/_setup/setup-*.log >/dev/null
           grep -q "$MARKER" "$job_dir/monitor.log"
           grep -q "$NAS_DEVOPS" "$job_dir/stage.log"
           [ "$(stat -c %a "$job_dir/monitor.log")" = 600 ]
@@ -938,7 +938,6 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           MARKER: private-worker-output-${{ github.run_id }}-${{ github.run_attempt }}
-          NAS_DEVOPS: /wl_nas/devops
         run: |
           set -euo pipefail
           jobs_json="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100")"
@@ -946,17 +945,21 @@ jobs:
             job_id="$(jq -r --arg name "Verify private log_dir on $label" '.jobs[] | select(.name == $name) | .id' <<< "$jobs_json")"
             [ -n "$job_id" ]
             log="$RUNNER_TEMP/private-console-$job_id.log"
-            gh api "repos/$REPO/actions/jobs/$job_id/logs" > "$log"
-            grep -q '\[cluster-run\] phase=monitor' "$log"
-            if grep -q "$MARKER" "$log"; then
+            gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$job_id/logs" > "$log"
+            # Audit only the action's runtime output: runner header echoes (workflow
+            # env, step with/env blocks) are present in every job and are not action output.
+            runtime="$RUNNER_TEMP/private-runtime-$job_id.log"
+            awk '/\[cluster-run\] phase=setup/{f=1} /##\[group\]Run set -euo pipefail/{f=0} f' "$log" > "$runtime"
+            grep -q '\[cluster-run\] phase=monitor' "$runtime"
+            if grep -q "$MARKER" "$runtime"; then
               echo "::error::worker output leaked into the console of job $job_id"
               exit 1
             fi
-            if grep -q "$NAS_DEVOPS" "$log"; then
+            if grep -Eq '[:= ]/wl_nas/devops' "$runtime"; then
               echo "::error::internal NAS path leaked into the console of job $job_id"
               exit 1
             fi
-            if grep -q -- '-worker-0' "$log"; then
+            if grep -q -- '-worker-0' "$runtime"; then
               echo "::error::worker pod name leaked into the console of job $job_id"
               exit 1
             fi

@@ -143,9 +143,12 @@ with `0700` permissions and each log file with `0600`, while the caller's origin
 - Detailed output from every phase is redirected into per-job files under
   `${log_dir}/${job_name}/`: `stage.log`, `submit.log`, `monitor.log`, `cleanup.log`,
   `summary.log`, and (when `dmesg_policy != 'never'`) `dmesg.log`. `Setup kubectl` writes
-  `setup-<run_id>-<run_attempt>.log` directly under `log_dir`.
+  `setup-<run_id>-<run_attempt>.log` under `log_dir/_setup/`.
 - The console shows only minimal `[cluster-run] phase=... status=...` lines plus a
-  path-free `::error::` on failure.
+  path-free `::error::` on failure. Because the runner echoes resolved step env values
+  into the log, the wrapper also registers `::add-mask::` for internal handoff values
+  (staging path, master runtime dir, queue reason, pod names) so those echoes render
+  as `***`.
 - Scheduling, step outputs, `GITHUB_ENV`/`GITHUB_OUTPUT` handoffs, dashboard task records
   and exit codes are unchanged: the wrapper only redirects stdout/stderr and execs the
   original script transparently when `log_dir` is empty.

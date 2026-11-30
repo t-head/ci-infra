@@ -89,6 +89,24 @@ set +e
 rc=$?
 set -e
 exec 4>&-
+
+# The runner echoes resolved step env values into the console log, so redirecting
+# stdout alone cannot hide internal handoffs. Mask them (log_dir mode only) once
+# the producing step finishes; later step env echoes then render as ***.
+_mask_internal_values() {
+  local file="$1" key val
+  [ -n "$file" ] && [ -f "$file" ] || return 0
+  while IFS='=' read -r key val; do
+    case "$key" in
+      SOURCE_STAGE_DIR|master_runtime_dir|queue_reason|task_pods|pod_queue|unscheduled_pods)
+        [ -n "$val" ] && printf '::add-mask::%s\n' "$val"
+        ;;
+    esac
+  done < "$file"
+}
+_mask_internal_values "${GITHUB_ENV:-}"
+_mask_internal_values "${GITHUB_OUTPUT:-}"
+
 if [ "$rc" -eq 0 ]; then
   printf '[cluster-run] phase=%s status=completed\n' "$phase"
 else
