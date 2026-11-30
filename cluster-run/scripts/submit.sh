@@ -22,6 +22,18 @@ log_error() { echo "::error::$*"; }
 
 set_output() {
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    # In log_dir mode fd 3 is the unredirected console: mask internal handoff
+    # values BEFORE they are written so a SIGKILL before the wrapper post-run
+    # hook cannot leave later step env echoes unmasked.
+    if [ -n "${INPUT_LOG_DIR:-}" ]; then
+      case "$1" in
+        master_runtime_dir|task_racks|task_pods|pod_queue|queue_reason)
+          case "$2" in
+            ''|*[!0-9.]*) { printf '::add-mask::%s\n' "$2" >&3; } 2>/dev/null || true ;;
+          esac
+          ;;
+      esac
+    fi
     echo "$1=$2" >> "$GITHUB_OUTPUT"
   else
     echo "[output] $1=$2"

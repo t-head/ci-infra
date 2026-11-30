@@ -3,6 +3,18 @@ set -euo pipefail
 
 set_output() {
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    # In log_dir mode fd 3 is the unredirected console: mask internal handoff
+    # values BEFORE they are written so a SIGKILL before the wrapper post-run
+    # hook cannot leave later step env echoes unmasked.
+    if [ -n "${INPUT_LOG_DIR:-}" ]; then
+      case "$1" in
+        master_runtime_dir|task_racks|task_pods|pod_queue|queue_reason)
+          case "$2" in
+            ''|*[!0-9.]*) { printf '::add-mask::%s\n' "$2" >&3; } 2>/dev/null || true ;;
+          esac
+          ;;
+      esac
+    fi
     echo "$1=$2" >> "$GITHUB_OUTPUT"
   else
     echo "[output] $1=$2"
@@ -24,6 +36,27 @@ if [ "${WORKERS_SUBMITTED:-true}" = false ]; then
   POD_SNAPSHOT='{"items":[]}'
 else
   POD_SNAPSHOT=$(timeout --signal=KILL 10s kubectl get pods -n "$NAMESPACE" -l "ppu-job=$JOB_NAME" -o json)
+fi
+
+# Best-effort pre-deletion worker Pod snapshots for log_dir consumers (imageID
+# provenance checks, OOM/eviction triage). Never blocks reporting or cleanup.
+if [ -n "${INPUT_LOG_DIR:-}" ]; then
+  (
+    umask 077
+    _snap_dir="${INPUT_LOG_DIR%/}/${JOB_NAME}"
+    mkdir -p -- "$_snap_dir" 2>/dev/null || exit 0
+    [ -L "$_snap_dir" ] && exit 0
+    printf '%s' "$POD_SNAPSHOT" | jq -r '.items[].metadata.name // empty' 2>/dev/null |
+    while IFS= read -r _name; do
+      _idx="${_name##*-worker-}"
+      case "$_idx" in ''|*[!0-9]*) continue ;; esac
+      printf '%s' "$POD_SNAPSHOT" | jq --arg n "$_name" '.items[] | select(.metadata.name == $n)' \
+        > "$_snap_dir/pod-status-worker-${_idx}.json" 2>/dev/null || continue
+      if [ "$_idx" = 0 ]; then
+        cp -f -- "$_snap_dir/pod-status-worker-0.json" "$_snap_dir/pod-status.json" 2>/dev/null || true
+      fi
+    done
+  ) || true
 fi
 
 QUEUE_START_EPOCH=0
