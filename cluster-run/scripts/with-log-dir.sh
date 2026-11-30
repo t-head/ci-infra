@@ -76,14 +76,15 @@ setup_log() {
   done
 
   # The setup phase runs before job naming and must never inherit an outer
-  # JOB_NAME (which could contain traversal segments); other phases require
-  # a safe job token so the per-job directory cannot escape log_dir.
-  if [ "$phase" = setup ]; then
+  # JOB_NAME (which could contain traversal segments). When naming was skipped
+  # (early failure), always-run phases fall back to _setup/ as well; unsafe
+  # nonempty names are rejected so the per-job directory cannot escape log_dir.
+  _job_name="${JOB_NAME:-}"
+  if [ "$phase" = setup ] || [ -z "$_job_name" ]; then
     job_dir="${dir}/_setup"
   else
-    _job_name="${JOB_NAME:-}"
     case "$_job_name" in
-      ''|.|..) echo "::error::Invalid JOB_NAME for private logging"; return 1 ;;
+      .|..) echo "::error::Invalid JOB_NAME for private logging"; return 1 ;;
       *[!A-Za-z0-9._-]*) echo "::error::Invalid JOB_NAME for private logging"; return 1 ;;
     esac
     job_dir="${dir}/${_job_name}"
@@ -147,6 +148,14 @@ fi
 # group signal directly and keeps its default dispositions.
 trap ':' TERM INT
 
+# Later caller steps must not inherit the internal staging path in their env.
+# Write the reset before the cleanup child starts so a force-kill during
+# resource deletion still leaves it in place; the child's own environment is
+# unaffected by GITHUB_ENV writes.
+if [ "$phase" = cleanup ] && [ -n "${GITHUB_ENV:-}" ]; then
+  echo "SOURCE_STAGE_DIR=" >> "$GITHUB_ENV" 2>/dev/null || true
+fi
+
 printf '[cluster-run] phase=%s status=started\n' "$phase"
 set +e
 "$@" >&4 2>&1
@@ -167,7 +176,14 @@ _mask_internal_values() {
         # Never mask bare numbers: a mask of "0" would redact every digit in
         # all subsequent console output.
         case "$val" in
-          ''|*[!0-9.]*) [ -n "$val" ] && printf '::add-mask::%s\n' "$val" ;;
+          ''|*[!0-9.]*)
+            if [ -n "$val" ]; then
+              _mask="${val//%/%25}"
+              _mask="${_mask//$'\r'/%0D}"
+              _mask="${_mask//$'\n'/%0A}"
+              printf '::add-mask::%s\n' "$_mask"
+            fi
+            ;;
         esac
         ;;
     esac
@@ -175,11 +191,6 @@ _mask_internal_values() {
 }
 _mask_internal_values "${GITHUB_ENV:-}"
 _mask_internal_values "${GITHUB_OUTPUT:-}"
-
-# Later caller steps must not inherit the internal staging path in their env.
-if [ "$phase" = cleanup ] && [ -n "${GITHUB_ENV:-}" ]; then
-  echo "SOURCE_STAGE_DIR=" >> "$GITHUB_ENV" 2>/dev/null || true
-fi
 
 if [ "$rc" -eq 0 ]; then
   printf '[cluster-run] phase=%s status=completed\n' "$phase"

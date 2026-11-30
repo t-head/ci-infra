@@ -41,7 +41,14 @@ set_output() {
       case "$1" in
         master_runtime_dir|task_racks|task_pods|pod_queue|queue_reason)
           case "$2" in
-            ''|*[!0-9.]*) { printf '::add-mask::%s\n' "$2" >&3; } 2>/dev/null || true ;;
+            ''|*[!0-9.]*)
+              # Workflow commands decode %0A/%0D/%25; escape so the registered
+              # mask matches the literal value that later headers echo.
+              _mask="${2//%/%25}"
+              _mask="${_mask//$'\r'/%0D}"
+              _mask="${_mask//$'\n'/%0A}"
+              { printf '::add-mask::%s\n' "$_mask" >&3; } 2>/dev/null || true
+              ;;
           esac
           ;;
       esac

@@ -10,7 +10,14 @@ set_output() {
       case "$1" in
         master_runtime_dir|task_racks|task_pods|pod_queue|queue_reason)
           case "$2" in
-            ''|*[!0-9.]*) { printf '::add-mask::%s\n' "$2" >&3; } 2>/dev/null || true ;;
+            ''|*[!0-9.]*)
+              # Workflow commands decode %0A/%0D/%25; escape so the registered
+              # mask matches the literal value that later headers echo.
+              _mask="${2//%/%25}"
+              _mask="${_mask//$'\r'/%0D}"
+              _mask="${_mask//$'\n'/%0A}"
+              { printf '::add-mask::%s\n' "$_mask" >&3; } 2>/dev/null || true
+              ;;
           esac
           ;;
       esac
@@ -46,14 +53,32 @@ if [ -n "${INPUT_LOG_DIR:-}" ]; then
     _snap_dir="${INPUT_LOG_DIR%/}/${JOB_NAME}"
     mkdir -p -- "$_snap_dir" 2>/dev/null || exit 0
     [ -L "$_snap_dir" ] && exit 0
+    # Clear the previous invocation's snapshots so stale provenance cannot
+    # survive a re-invocation with fewer or no workers.
+    for _old in "$_snap_dir"/pod-status.json "$_snap_dir"/pod-status-worker-*.json; do
+      [ -e "$_old" ] || [ -L "$_old" ] || continue
+      rm -f -- "$_old" 2>/dev/null || true
+    done
     printf '%s' "$POD_SNAPSHOT" | jq -r '.items[].metadata.name // empty' 2>/dev/null |
     while IFS= read -r _name; do
       _idx="${_name##*-worker-}"
       case "$_idx" in ''|*[!0-9]*) continue ;; esac
-      printf '%s' "$POD_SNAPSHOT" | jq --arg n "$_name" '.items[] | select(.metadata.name == $n)' \
-        > "$_snap_dir/pod-status-worker-${_idx}.json" 2>/dev/null || continue
-      if [ "$_idx" = 0 ]; then
-        cp -f -- "$_snap_dir/pod-status-worker-0.json" "$_snap_dir/pod-status.json" 2>/dev/null || true
+      # Fresh temp files avoid following symlinks/FIFOs at the target path and
+      # guarantee 0600 regardless of any pre-existing file mode.
+      _tmp="$(mktemp "$_snap_dir/.pod-status.XXXXXX" 2>/dev/null)" || continue
+      if printf '%s' "$POD_SNAPSHOT" | jq --arg n "$_name" '.items[] | select(.metadata.name == $n)' > "$_tmp" 2>/dev/null; then
+        chmod 0600 "$_tmp" 2>/dev/null || true
+        mv -f -- "$_tmp" "$_snap_dir/pod-status-worker-${_idx}.json" 2>/dev/null || rm -f -- "$_tmp" 2>/dev/null || true
+        if [ "$_idx" = 0 ]; then
+          _tmp0="$(mktemp "$_snap_dir/.pod-status.XXXXXX" 2>/dev/null)" || continue
+          if cp -- "$_snap_dir/pod-status-worker-0.json" "$_tmp0" 2>/dev/null; then
+            mv -f -- "$_tmp0" "$_snap_dir/pod-status.json" 2>/dev/null || rm -f -- "$_tmp0" 2>/dev/null || true
+          else
+            rm -f -- "$_tmp0" 2>/dev/null || true
+          fi
+        fi
+      else
+        rm -f -- "$_tmp" 2>/dev/null || true
       fi
     done
   ) || true

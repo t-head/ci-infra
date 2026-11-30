@@ -903,12 +903,18 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((log_dir / "_setup" / "setup.log").is_file())
         self.assertFalse((resolved_root / "evil").exists())
-        for bad in ("../evil", "bad/name", "", "..", "."):
+        for bad in ("../evil", "bad/name", "..", "."):
             with self.subTest(job_name=bad):
                 result = subprocess.run(self.wrapper("submit", "submit.log", "echo ok"),
                                         env=dict(env, JOB_NAME=bad), text=True, capture_output=True, timeout=15)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("::error::", result.stdout)
+        # When naming was skipped, always-run phases fall back to _setup/.
+        for phase in ("cleanup", "summary", "dmesg"):
+            result = subprocess.run(self.wrapper(phase, f"{phase}.log", "echo ok"),
+                                    env=dict(env, JOB_NAME=""), text=True, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((log_dir / "_setup" / f"{phase}.log").is_file())
 
     def test_log_dir_pre_write_mask_survives_sigkill(self):
         log_dir = self.root.resolve() / "kill-logs"
@@ -1005,6 +1011,13 @@ class StagingTests(unittest.TestCase):
         kubectl.chmod(0o755)
         self.fake("timeout")
         out_file = self.root / "snap-out"
+        # Stale prior-invocation snapshot and a symlinked target must not survive.
+        stale_dir = log_dir / "fixture-job"
+        stale_dir.mkdir(parents=True)
+        (stale_dir / "pod-status-worker-5.json").write_text('{"stale":true}')
+        outside = self.root / "outside-target.json"
+        outside.write_text('{"outside":true}')
+        (stale_dir / "pod-status-worker-0.json").symlink_to(outside)
         env = dict(self.env, INPUT_LOG_DIR=str(log_dir), PODS_JSON_FILE=str(pods_file),
                    GITHUB_OUTPUT=str(out_file), JOB_START_TIME="1764460800", JOB_STATUS="succeeded",
                    INPUT_NAMESPACE="ppu-sched", INPUT_NPROC_PER_NODE="1")
@@ -1020,6 +1033,9 @@ class StagingTests(unittest.TestCase):
                          "fixture-job-worker-0")
         self.assertIn("imageID", (snap_dir / "pod-status-worker-1.json").read_text())
         self.assertIn("task_pods=fixture-job-worker-0,fixture-job-worker-1", out_file.read_text())
+        self.assertFalse((stale_dir / "pod-status-worker-5.json").exists())
+        self.assertFalse((stale_dir / "pod-status-worker-0.json").is_symlink())
+        self.assertEqual(outside.read_text(), '{"outside":true}')
         # Empty snapshot (workers never submitted) must not fail or write files.
         env = dict(env, WORKERS_SUBMITTED="false", INPUT_LOG_DIR=str(resolved_root / "snap-empty"))
         result = subprocess.run([self.bash, str(ACTION / "scripts" / "report-job.sh")],
@@ -1035,6 +1051,40 @@ class StagingTests(unittest.TestCase):
         result = subprocess.run(self.wrapper("cleanup", "cleanup.log", "echo ok"),
                                 env=env, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(env_file.read_text().endswith("SOURCE_STAGE_DIR=\n"))
+
+    def test_log_dir_empty_handoff_value_preserves_child_rc(self):
+        log_dir = self.root.resolve() / "empty-logs"
+        out_file = self.root / "empty-out"
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), GITHUB_OUTPUT=str(out_file))
+        cmd = "echo 'task_racks=' >> \"$GITHUB_OUTPUT\"; exit 3"
+        result = subprocess.run(self.wrapper("submit", "submit.log", cmd),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("::error::[cluster-run] phase=submit status=failed rc=3", result.stdout)
+
+    def test_log_dir_mask_escapes_workflow_command_encoding(self):
+        capture = self.root / "esc-capture"
+        out_file = self.root / "esc-out"
+        text = (ACTION / "scripts" / "report-job.sh").read_text()
+        import re
+        func = re.search(r"set_output\(\) \{.*?\n\}", text, re.DOTALL).group(0)
+        script_path = self.root / "esc-test.sh"
+        script_path.write_text(func + '\nset_output queue_reason "bad%0Avalue"\n')
+        env = dict(self.env, INPUT_LOG_DIR=str(self.root / "esc-logs"), GITHUB_OUTPUT=str(out_file))
+        result = subprocess.run([self.bash, "-c", f'exec 3>"{capture}"; exec {shlex.quote(self.bash)} "{script_path}"'],
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("::add-mask::bad%250Avalue", capture.read_text())
+
+    def test_cleanup_env_reset_survives_child_sigkill(self):
+        log_dir = self.root.resolve() / "killclr-logs"
+        env_file = self.root / "killclr-env"
+        env_file.write_text("SOURCE_STAGE_DIR=/wl_nas/devops/x/source.tar.gz\n")
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), GITHUB_ENV=str(env_file))
+        result = subprocess.run(self.wrapper("cleanup", "cleanup.log", "kill -9 $$"),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 137)
         self.assertTrue(env_file.read_text().endswith("SOURCE_STAGE_DIR=\n"))
 
     def test_yaml_inline_bash_syntax(self):

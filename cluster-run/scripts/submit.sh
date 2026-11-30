@@ -29,7 +29,14 @@ set_output() {
       case "$1" in
         master_runtime_dir|task_racks|task_pods|pod_queue|queue_reason)
           case "$2" in
-            ''|*[!0-9.]*) { printf '::add-mask::%s\n' "$2" >&3; } 2>/dev/null || true ;;
+            ''|*[!0-9.]*)
+              # Workflow commands decode %0A/%0D/%25; escape so the registered
+              # mask matches the literal value that later headers echo.
+              _mask="${2//%/%25}"
+              _mask="${_mask//$'\r'/%0D}"
+              _mask="${_mask//$'\n'/%0A}"
+              { printf '::add-mask::%s\n' "$_mask" >&3; } 2>/dev/null || true
+              ;;
           esac
           ;;
       esac
@@ -955,6 +962,9 @@ MASTER_ADDR="${JOB_NAME}-worker-0.${JOB_NAME}.${NAMESPACE}.svc.cluster.local"
 [ "$SINGLE_MODE" = true ] && MASTER_ADDR="127.0.0.1"
 
 # --- Create N Pods in a loop ---
+# Mark submission before the first create attempt so a mid-loop failure
+# still snapshots the workers that were already created.
+WORKERS_SUBMITTED=true
 for i in $(seq 0 $(( NNODES - 1 ))); do
   if [ "$MASTER_MULTI" = true ]; then
     MASTER_VOLUME_DEFS="    - name: cluster-runtime
@@ -1077,7 +1087,6 @@ POD_EOF
   kube_request create -f "$POD_MANIFEST"
 done
 
-WORKERS_SUBMITTED=true
 log_info "All ${NNODES} worker Pods submitted"
 
 # --- Write the task record to NAS ---

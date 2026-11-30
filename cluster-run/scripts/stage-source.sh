@@ -52,7 +52,10 @@ tar czf "$_local_tarball" \
 cp "$_local_tarball" "$STAGE_TARBALL"
 rm -f "$_local_tarball"
 if [ -n "${INPUT_LOG_DIR:-}" ]; then
-  { printf '::add-mask::%s\n' "$STAGE_TARBALL" >&3; } 2>/dev/null || true
+  _mask="${STAGE_TARBALL//%/%25}"
+  _mask="${_mask//$'\r'/%0D}"
+  _mask="${_mask//$'\n'/%0A}"
+  { printf '::add-mask::%s\n' "$_mask" >&3; } 2>/dev/null || true
 fi
 echo "SOURCE_STAGE_DIR=$STAGE_TARBALL" >> "$GITHUB_ENV"
 echo "✓ Source archived and staged on NAS: $STAGE_TARBALL ($(du -h "$STAGE_TARBALL" | cut -f1))"
