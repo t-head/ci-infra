@@ -7,11 +7,6 @@ set -euo pipefail
 # GITHUB_OUTPUT, GITHUB_PATH, exit codes) are left untouched, and with an
 # empty log_dir the target command execs transparently.
 
-_reject() {
-  echo "::error::$1"
-  exit 1
-}
-
 if [ "$#" -lt 4 ] || [ "${3:-}" != "--" ]; then
   echo "::error::Usage: with-log-dir.sh <phase> <logfile> -- <cmd...>" >&2
   exit 2
@@ -20,68 +15,112 @@ phase="$1"
 logfile="$2"
 shift 3
 
-[[ "$phase" =~ ^[a-z0-9_-]+$ ]] || _reject "Invalid phase name"
-[[ "$logfile" =~ ^[A-Za-z0-9._-]+$ ]] || _reject "Invalid log file name"
+[[ "$phase" =~ ^[a-z0-9_-]+$ ]] || { echo "::error::Invalid phase name"; exit 1; }
+[[ "$logfile" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid log file name"; exit 1; }
 
 if [ -z "${INPUT_LOG_DIR:-}" ]; then
   exec "$@"
 fi
 
-# Validate the caller-provided directory before any output is redirected.
-dir="${INPUT_LOG_DIR}"
-case "$dir" in
-  /*) ;;
-  *) _reject "log_dir must be an absolute path" ;;
-esac
-case "$dir" in
-  *[[:cntrl:]]*) _reject "log_dir must not contain control characters" ;;
-esac
-while [ "$dir" != "/" ] && [ "$dir" != "${dir%/}" ]; do
-  dir="${dir%/}"
-done
-case "${dir}/" in
-  /|*/./*|*/../*|*//*) _reject "log_dir must be a normalized absolute path without '.' or '..' segments" ;;
-esac
-if [ -n "${GITHUB_WORKSPACE:-}" ]; then
-  _ws="$GITHUB_WORKSPACE"
-  _phys_ws="$(cd -P -- "$GITHUB_WORKSPACE" 2>/dev/null && pwd -P || true)"
-  for _w in "$_ws" "$_phys_ws"; do
-    [ -n "$_w" ] || continue
-    while [ "$_w" != "/" ] && [ "$_w" != "${_w%/}" ]; do
-      _w="${_w%/}"
-    done
-    case "$dir" in
-      "$_w"|"$_w"/*) _reject "log_dir must be outside GITHUB_WORKSPACE" ;;
-    esac
-  done
-fi
-_cur=""
-IFS='/' read -ra _segs <<< "${dir#/}"
-for _seg in "${_segs[@]}"; do
-  [ -n "$_seg" ] || continue
-  _cur="${_cur}/${_seg}"
-  if [ -L "$_cur" ]; then
-    _reject "log_dir must not be or traverse a symlink"
-  fi
-  if [ -e "$_cur" ] && [ ! -d "$_cur" ]; then
-    _reject "log_dir path component is not a directory"
-  fi
-done
-
-job_dir="${dir}/${JOB_NAME:-_setup}"
 _orig_umask="$(umask)"
-umask 077
-mkdir -p -- "$job_dir" || _reject "Unable to create log_dir"
-[ -d "$job_dir" ] && [ -w "$job_dir" ] || _reject "log_dir is not a writable directory"
-log_path="${job_dir}/${logfile}"
-if [ -L "$log_path" ] || { [ -e "$log_path" ] && [ ! -f "$log_path" ]; }; then
-  _reject "Refusing to write log to non-regular path"
+
+# Validate the caller-provided directory and open the private log on fd 4.
+# Returns 1 (with a path-free ::error::) instead of exiting so the cleanup
+# phase can fall back to running the wrapped script without private logging.
+setup_log() {
+  local dir="${INPUT_LOG_DIR}" _cur="" _seg _w _phys_ws
+  local -a _segs=()
+  case "$dir" in
+    /*) ;;
+    *) echo "::error::log_dir must be an absolute path"; return 1 ;;
+  esac
+  case "$dir" in
+    *[[:cntrl:]]*) echo "::error::log_dir must not contain control characters"; return 1 ;;
+  esac
+  while [ "$dir" != "/" ] && [ "$dir" != "${dir%/}" ]; do
+    dir="${dir%/}"
+  done
+  case "${dir}/" in
+    /|*/./*|*/../*|*//*)
+      echo "::error::log_dir must be a normalized absolute path without '.' or '..' segments"
+      return 1 ;;
+  esac
+  if [ -n "${GITHUB_WORKSPACE:-}" ]; then
+    _phys_ws="$(cd -P -- "$GITHUB_WORKSPACE" 2>/dev/null && pwd -P || true)"
+    for _w in "$GITHUB_WORKSPACE" "$_phys_ws"; do
+      [ -n "$_w" ] || continue
+      while [ "$_w" != "/" ] && [ "$_w" != "${_w%/}" ]; do
+        _w="${_w%/}"
+      done
+      case "$dir" in
+        "$_w"|"$_w"/*) echo "::error::log_dir must be outside GITHUB_WORKSPACE"; return 1 ;;
+      esac
+    done
+  fi
+  IFS='/' read -ra _segs <<< "${dir#/}"
+  for _seg in "${_segs[@]}"; do
+    [ -n "$_seg" ] || continue
+    _cur="${_cur}/${_seg}"
+    if [ -L "$_cur" ]; then
+      echo "::error::log_dir must not be or traverse a symlink"
+      return 1
+    fi
+    if [ -e "$_cur" ] && [ ! -d "$_cur" ]; then
+      echo "::error::log_dir path component is not a directory"
+      return 1
+    fi
+  done
+
+  local job_dir="${dir}/${JOB_NAME:-_setup}"
+  umask 077
+  if ! mkdir -p -- "$job_dir" 2>/dev/null; then
+    umask "$_orig_umask"
+    echo "::error::Unable to create log_dir"
+    return 1
+  fi
+  if [ -L "$job_dir" ] || [ ! -d "$job_dir" ] || [ ! -w "$job_dir" ]; then
+    umask "$_orig_umask"
+    echo "::error::log_dir is not a writable directory"
+    return 1
+  fi
+  local log_path="${job_dir}/${logfile}"
+  if [ -L "$log_path" ] || { [ -e "$log_path" ] && [ ! -f "$log_path" ]; }; then
+    umask "$_orig_umask"
+    echo "::error::Refusing to write log to non-regular path"
+    return 1
+  fi
+  # Suppress the shell's own redirection diagnostic, which would print log_path.
+  if ! exec 4>>"$log_path" 2>/dev/null; then
+    umask "$_orig_umask"
+    echo "::error::Unable to open log file"
+    return 1
+  fi
+  if ! chmod 0600 "$log_path" 2>/dev/null; then
+    exec 4>&-
+    umask "$_orig_umask"
+    echo "::error::Unable to secure log file permissions"
+    return 1
+  fi
+  # Restore the caller umask so NAS artifacts and dashboard records keep their
+  # standard permissions; only the log file itself stays private.
+  umask "$_orig_umask"
+  return 0
+}
+
+if ! setup_log; then
+  if [ "$phase" = cleanup ]; then
+    exec 4>/dev/null
+    printf '::warning::[cluster-run] phase=cleanup private logging unavailable; continuing resource cleanup\n'
+  else
+    exit 1
+  fi
 fi
-exec 4>>"$log_path" || _reject "Unable to open log file"
-chmod 0600 "$log_path" 2>/dev/null || true
-# Restore the caller umask so NAS artifacts and dashboard records keep their
-# standard permissions; only the log file itself stays private.
-umask "$_orig_umask"
+
+# The runner signals the whole process group on cancellation. Keep the wrapper
+# alive until the foreground child finishes its own handler so the next step
+# (cleanup) never races an unfinished submit/monitor; the child receives the
+# group signal directly and keeps its default dispositions.
+trap ':' TERM INT
 
 printf '[cluster-run] phase=%s status=started\n' "$phase"
 set +e

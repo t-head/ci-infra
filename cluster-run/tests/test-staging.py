@@ -848,6 +848,50 @@ class StagingTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertTrue(marker.is_file(), "Child must receive the process-group SIGTERM")
         self.assertEqual(marker.read_text().strip(), "term")
+        self.assertEqual(proc.returncode, 42, "Wrapper must wait for the child handler and propagate its exit code")
+
+    def test_with_log_dir_cleanup_falls_back_when_logging_unavailable(self):
+        resolved_root = self.root.resolve()
+        blocked = resolved_root / "not-a-dir"
+        blocked.write_text("file\n")
+        done_marker = resolved_root / "cleanup-ran"
+        env = dict(self.env, INPUT_LOG_DIR=str(blocked))
+        cmd = f"echo cleaned > {shlex.quote(str(done_marker))}"
+        result = subprocess.run(self.wrapper("cleanup", "cleanup.log", cmd),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(done_marker.is_file(), "cleanup must run even when private logging is unavailable")
+        self.assertIn("::warning::", result.stdout)
+        self.assertNotIn(str(blocked), result.stdout + result.stderr)
+        # Non-cleanup phases fail closed on the same invalid directory.
+        result = subprocess.run(self.wrapper("submit", "submit.log", "echo ok"),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_with_log_dir_rejects_symlinked_job_directory(self):
+        resolved_root = self.root.resolve()
+        log_dir = resolved_root / "sym-job-logs"
+        log_dir.mkdir()
+        (log_dir / "fixture-job").symlink_to(self.workspace.resolve())
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir))
+        result = subprocess.run(self.wrapper("submit", "submit.log", "echo ok"),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::", result.stdout)
+        self.assertFalse((self.workspace / "submit.log").exists())
+
+    def test_with_log_dir_open_failure_is_path_free(self):
+        resolved_root = self.root.resolve()
+        log_dir = resolved_root / "open-fail-logs"
+        job_dir = log_dir / "fixture-job"
+        job_dir.mkdir(parents=True)
+        (job_dir / "submit.log").mkdir()
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir))
+        result = subprocess.run(self.wrapper("submit", "submit.log", "echo ok"),
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::", result.stdout)
+        self.assertNotIn(str(log_dir), result.stdout + result.stderr)
 
     def test_yaml_inline_bash_syntax(self):
         scripts = [step["run"] for step in self.action["runs"]["steps"] if "run" in step]

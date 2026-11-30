@@ -151,7 +151,9 @@ with `0700` permissions and each log file with `0600`, while the caller's origin
   as `***`.
 - Scheduling, step outputs, `GITHUB_ENV`/`GITHUB_OUTPUT` handoffs, dashboard task records
   and exit codes are unchanged: the wrapper only redirects stdout/stderr and execs the
-  original script transparently when `log_dir` is empty.
+  original script transparently when `log_dir` is empty. If private logging becomes
+  unavailable, the `cleanup` phase still runs (with a console warning) so cluster
+  resources are always removed; other phases fail closed.
 
 Because GitHub Actions prints non-secret action inputs in step headers, public-repository
 callers should source `log_dir` from a secret or emit `::add-mask::` before invoking the
