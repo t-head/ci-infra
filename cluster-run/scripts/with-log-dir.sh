@@ -137,8 +137,12 @@ _mask_internal_values() {
   [ -n "$file" ] && [ -f "$file" ] || return 0
   while IFS='=' read -r key val; do
     case "$key" in
-      SOURCE_STAGE_DIR|master_runtime_dir|queue_reason|task_pods|pod_queue|unscheduled_pods)
-        [ -n "$val" ] && printf '::add-mask::%s\n' "$val"
+      SOURCE_STAGE_DIR|master_runtime_dir|queue_reason|task_pods|pod_queue)
+        # Never mask bare numbers: a mask of "0" would redact every digit in
+        # all subsequent console output.
+        case "$val" in
+          ''|*[!0-9.]*) [ -n "$val" ] && printf '::add-mask::%s\n' "$val" ;;
+        esac
         ;;
     esac
   done < "$file"

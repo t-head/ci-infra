@@ -904,22 +904,32 @@ jobs:
           NAS_DEVOPS: /wl_nas/devops
         run: |
           set -euo pipefail
+          trap 'rc=$?; echo "assert: FAILED rc=$rc line=$LINENO"; ls -la "${job_dir:-}" 2>/dev/null || true; cat "${record:-}" 2>/dev/null || true; exit $rc' ERR
+          echo "assert: terminal state status=$REPORTED_STATUS outcome=$REPORTED_OUTCOME"
           [ "$REPORTED_STATUS" = "$REQUIRED_STATUS" ]
           [ "$REPORTED_OUTCOME" = "$REQUIRED_OUTCOME" ]
           job_dir="$LOG_DIR/$REPORTED_NAME"
+          echo "assert: per-job phase logs"
           for phase in stage submit monitor cleanup summary dmesg; do
             test -s "$job_dir/$phase.log"
           done
+          echo "assert: setup log"
           ls "$LOG_DIR"/_setup/setup-*.log >/dev/null
+          echo "assert: worker output captured privately"
           grep -q "$MARKER" "$job_dir/monitor.log"
+          echo "assert: staging path captured privately"
           grep -q "$NAS_DEVOPS" "$job_dir/stage.log"
+          echo "assert: permissions"
           [ "$(stat -c %a "$job_dir/monitor.log")" = 600 ]
           [ "$(stat -c %a "$job_dir")" = 700 ]
+          echo "assert: pods cleaned"
           pods="$(kubectl get pods -n "$TEST_NAMESPACE" -l "ppu-job=$REPORTED_NAME" -o name)"
           test -z "$pods"
+          echo "assert: dashboard terminal record"
           record="$NAS_DEVOPS/ppu-dashboard/tasks/$REPORTED_NAME.json"
           test -s "$record"
           jq -e --arg s "$REQUIRED_STATUS" '.status == $s' "$record"
+          echo "assert: all checks passed"
 
   log-dir-console-audit:
     name: Audit private workload console output

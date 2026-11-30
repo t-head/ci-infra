@@ -773,6 +773,7 @@ class StagingTests(unittest.TestCase):
                'echo "job_status=succeeded" >> "$GITHUB_OUTPUT"; '
                'echo "master_runtime_dir=/wl_nas/devops/runtime/master/j1" >> "$GITHUB_OUTPUT"; '
                'echo "task_pods=fixture-job-worker-0" >> "$GITHUB_OUTPUT"; '
+               'echo "unscheduled_pods=0" >> "$GITHUB_OUTPUT"; '
                'touch "$INPUT_LOG_DIR/child-file"')
         result = subprocess.run(self.wrapper("monitor", "monitor.log", cmd),
                                 env=env, text=True, capture_output=True, timeout=15)
@@ -786,11 +787,11 @@ class StagingTests(unittest.TestCase):
                           "::add-mask::fixture-job-worker-0",
                           "[cluster-run] phase=monitor status=completed"])
         self.assertEqual(result.stderr, "")
-        # State channels are untouched.
+        self.assertNotIn("::add-mask::0", result.stdout)
         self.assertEqual(env_file.read_text(), "SOURCE_STAGE_DIR=/wl_nas/devops/x/source.tar.gz\n")
         self.assertEqual(out_file.read_text(),
                          "job_status=succeeded\nmaster_runtime_dir=/wl_nas/devops/runtime/master/j1\n"
-                         "task_pods=fixture-job-worker-0\n")
+                         "task_pods=fixture-job-worker-0\nunscheduled_pods=0\n")
         job_dir = log_dir / "fixture-job"
         log_text = (job_dir / "monitor.log").read_text()
         self.assertIn(marker, log_text)
