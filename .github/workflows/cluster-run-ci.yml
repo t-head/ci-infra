@@ -853,7 +853,7 @@ jobs:
       matrix:
         include:
           - label: success
-            tail: sleep 5
+            tail: sleep 45
             expected_status: succeeded
             expected_outcome: success
           - label: command failure

@@ -164,18 +164,31 @@ if [ "$phase" = submit ] || [ "$phase" = monitor ]; then
 import os, sys, time
 interval = int(sys.argv[1])
 phase = sys.argv[2]
-parent = os.getppid()
+parent = int(sys.argv[3])
+tick = min(interval, 5)
 elapsed = 0
+waited = 0
 while True:
-    time.sleep(interval)
-    if os.getppid() != parent:
+    # Explicit parent pid (not getppid) avoids recording a reaper if the
+    # wrapper dies during startup; short ticks bound orphan pipe holding once
+    # the runner reaps the wrapper (a zombie still answers signal 0).
+    try:
+        os.kill(parent, 0)
+    except ProcessLookupError:
         break
+    except PermissionError:
+        pass
+    time.sleep(tick)
+    waited += tick
+    if waited < interval:
+        continue
+    waited = 0
     elapsed += interval
     try:
         os.write(3, ("[cluster-run] phase=%s status=running elapsed_s=%d\n" % (phase, elapsed)).encode())
     except OSError:
         break
-' "$_ka_interval" "$phase" &
+' "$_ka_interval" "$phase" "$$" &
     keepalive_pid=$!
   else
     printf '::warning::[cluster-run] python3 unavailable; console keepalive disabled\n'
