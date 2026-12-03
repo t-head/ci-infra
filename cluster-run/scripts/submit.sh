@@ -171,11 +171,33 @@ esac
 
 # Default NAS mounts, shared by the pod spec and host_volumes deduplication.
 # Entry format: "volumeName|containerMountPath|hostPath"
-DEFAULT_NAS_VOLUMES=(
-  "nas-aisw|/nas_aisw|/nas_aisw"
-  "wl-nas|/mnt/wl_nas|/wl_nas"
-  "wl-nas-direct|/wl_nas|/wl_nas"
-)
+DEFAULT_NAS_MOUNTS="${INPUT_DEFAULT_NAS_MOUNTS:-rw}"
+DEFAULT_NAS_MOUNTS=$(printf '%s' "$DEFAULT_NAS_MOUNTS" | tr '[:upper:]' '[:lower:]')
+case "$DEFAULT_NAS_MOUNTS" in
+  rw|ro|none) ;;
+  *)
+    log_error "default_nas_mounts must be rw, ro or none; got '${DEFAULT_NAS_MOUNTS}'"
+    exit 1
+    ;;
+esac
+if [ "$DMESG_POLICY" != "never" ] && [ "$DEFAULT_NAS_MOUNTS" != "rw" ]; then
+  log_error "dmesg_policy=${DMESG_POLICY} requires default_nas_mounts=rw"
+  exit 1
+fi
+if [ "$MASTER_MULTI" = true ] && [ "$DEFAULT_NAS_MOUNTS" != "rw" ]; then
+  log_error "multi-node master mode requires default_nas_mounts=rw"
+  exit 1
+fi
+
+if [ "$DEFAULT_NAS_MOUNTS" = "none" ]; then
+  DEFAULT_NAS_VOLUMES=()
+else
+  DEFAULT_NAS_VOLUMES=(
+    "nas-aisw|/nas_aisw|/nas_aisw"
+    "wl-nas|/mnt/wl_nas|/wl_nas"
+    "wl-nas-direct|/wl_nas|/wl_nas"
+  )
+fi
 
 case "$TIMEOUT_MINUTES" in
   ''|*[!0-9]*|0*)
@@ -621,39 +643,175 @@ if [ -n "$DNS_POLICY" ]; then
   _append_pod_option "dnsPolicy: ${DNS_POLICY}"
 fi
 
+_canonicalize_source_mount_path() {
+  local _label=$1 _raw=$2
+  if [ -z "$_raw" ] || [[ ! "$_raw" =~ ^/ ]] || [[ "$_raw" =~ [[:cntrl:]] ]]; then
+    log_error "${_label}: invalid absolute path '${_raw}'"
+    exit 1
+  fi
+  local _old_ifs="$IFS"
+  local _segs=()
+  local _out=()
+  local _seg
+  IFS='/' read -ra _segs <<< "$_raw"
+  IFS="$_old_ifs"
+  for _seg in "${_segs[@]+"${_segs[@]}"}"; do
+    case "$_seg" in
+      ""|".") continue ;;
+      "..")
+        log_error "${_label}: invalid absolute path '${_raw}'"
+        exit 1
+        ;;
+      *) _out+=("$_seg") ;;
+    esac
+  done
+  if [ "${#_out[@]}" -eq 0 ]; then
+    log_error "${_label}: root mount path '/' is not allowed"
+    exit 1
+  fi
+  local _joined=""
+  for _seg in "${_out[@]}"; do
+    _joined+="/${_seg}"
+  done
+  printf '%s' "$_joined"
+}
+
+_canonicalize_abs_mount_path() {
+  local _label=$1 _raw=$2
+  local _path_re='^/[A-Za-z0-9._/@+= -]+$'
+  if [ -z "$_raw" ] || [[ "$_raw" =~ [[:cntrl:]] ]] || [[ ! "$_raw" =~ $_path_re ]]; then
+    log_error "${_label}: invalid absolute path '${_raw}'"
+    exit 1
+  fi
+  _canonicalize_source_mount_path "$_label" "$_raw"
+}
+
+_paths_overlap() {
+  local _a=$1 _b=$2
+  [ "$_a" = "$_b" ] || [ "$_a" = "/" ] || [ "$_b" = "/" ] || [[ "$_a" == "$_b"/* ]] || [[ "$_b" == "$_a"/* ]]
+}
+
+_RESERVED_CLUSTER_MOUNTS=(
+  "/dev/shm"
+  "/run/cluster-stage"
+  "/run/cluster"
+  "/run/cluster-config"
+)
+
+_canon_source_mount=""
+_stage_tarball_dir=""
+if [ -n "$SOURCE_STAGE_DIR" ]; then
+  if [[ "$SOURCE_MOUNT_PATH" == /* ]]; then
+    _canon_source_mount=$(_canonicalize_source_mount_path "source_dir" "$SOURCE_MOUNT_PATH")
+    for _reserved in "${_RESERVED_CLUSTER_MOUNTS[@]}"; do
+      if _paths_overlap "$_canon_source_mount" "$_reserved"; then
+        log_error "source_dir '${_canon_source_mount}' overlaps runtime-owned mount '${_reserved}'"
+        exit 1
+      fi
+    done
+    if [ "$DEFAULT_NAS_MOUNTS" = "ro" ]; then
+      for _def_entry in "${DEFAULT_NAS_VOLUMES[@]+"${DEFAULT_NAS_VOLUMES[@]}"}"; do
+        IFS='|' read -r _def_name _def_cpath _def_hpath <<< "$_def_entry"
+        if _paths_overlap "$_canon_source_mount" "$_def_cpath"; then
+          log_error "source_dir '${_canon_source_mount}' overlaps read-only default mount '${_def_cpath}'"
+          exit 1
+        fi
+      done
+    fi
+  elif [ -n "$HOST_VOLUMES" ] || [ "$DEFAULT_NAS_MOUNTS" != "rw" ]; then
+    log_error "source_dir must be an absolute path when source staging is combined with host_volumes or default_nas_mounts=${DEFAULT_NAS_MOUNTS} (got '${SOURCE_MOUNT_PATH}')"
+    exit 1
+  fi
+  if [ "$DEFAULT_NAS_MOUNTS" != "none" ]; then
+    if [[ "$SOURCE_STAGE_DIR" == /wl_nas/* ]]; then
+      _stage_tarball_dir=$(_canonicalize_abs_mount_path "SOURCE_STAGE_DIR parent" "$(dirname "/mnt/wl_nas/${SOURCE_STAGE_DIR#/wl_nas/}")")
+    elif [[ "$SOURCE_STAGE_DIR" == /* ]]; then
+      _stage_tarball_dir=$(_canonicalize_abs_mount_path "SOURCE_STAGE_DIR parent" "$(dirname "$SOURCE_STAGE_DIR")")
+    fi
+  fi
+fi
+
 HOST_VOLUME_MOUNTS=""
 HOST_VOLUME_DEFS=""
 if [ -n "$HOST_VOLUMES" ]; then
   _vol_idx=0
+  _seen_container_paths="|"
   IFS=',' read -ra _vol_pairs <<< "$HOST_VOLUMES"
   for _pair in "${_vol_pairs[@]}"; do
+    _pair=$(printf '%s' "$_pair" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     [ -z "$_pair" ] && continue
-    _host_path="${_pair%%:*}"
-    _container_path="${_pair#*:}"
-    if [ -z "$_host_path" ] || [ -z "$_container_path" ]; then
-      log_error "Invalid host_volumes format: '${_pair}'; expected /host/path:/container/path"
+    IFS=':' read -ra _parts <<< "$_pair"
+    if [ "${#_parts[@]}" -lt 2 ] || [ "${#_parts[@]}" -gt 3 ]; then
+      log_error "Invalid host_volumes format: '${_pair}'; expected /host/path:/container/path[:ro|:rw]"
       exit 1
     fi
-    # Filter paths that duplicate default NAS mounts.
+    _host_path=$(_canonicalize_abs_mount_path "host_volumes host path" "${_parts[0]}")
+    _container_path=$(_canonicalize_abs_mount_path "host_volumes container path" "${_parts[1]}")
+    _vol_mode="${_parts[2]:-rw}"
+    _vol_mode=$(printf '%s' "$_vol_mode" | tr '[:upper:]' '[:lower:]')
+    case "$_vol_mode" in
+      ro|rw) ;;
+      *)
+        log_error "Invalid host_volumes mount mode in '${_pair}'; expected ro or rw"
+        exit 1
+        ;;
+    esac
+    for _reserved in "${_RESERVED_CLUSTER_MOUNTS[@]}"; do
+      if _paths_overlap "$_container_path" "$_reserved"; then
+        log_error "host_volumes container path '${_container_path}' overlaps runtime-owned mount '${_reserved}'"
+        exit 1
+      fi
+    done
+    if [ -n "$SOURCE_STAGE_DIR" ] && [ -n "$_canon_source_mount" ] && _paths_overlap "$_container_path" "$_canon_source_mount"; then
+      log_error "host_volumes container path '${_container_path}' overlaps staged source path '${_canon_source_mount}'"
+      exit 1
+    fi
+    case "$_seen_container_paths" in
+      *"|${_container_path}|"*)
+        log_error "host_volumes contains duplicate container path '${_container_path}'"
+        exit 1
+        ;;
+    esac
+    # Reject conflicts with active default NAS mounts; only deduplicate identical declarations.
     _is_default=false
-    for _def_entry in "${DEFAULT_NAS_VOLUMES[@]}"; do
-      _def_path="${_def_entry#*|}"; _def_path="${_def_path%%|*}"
-      if [ "$_container_path" = "$_def_path" ]; then
-        _is_default=true
-        break
+    for _def_entry in "${DEFAULT_NAS_VOLUMES[@]+"${DEFAULT_NAS_VOLUMES[@]}"}"; do
+      IFS='|' read -r _def_name _def_cpath _def_hpath <<< "$_def_entry"
+      if [ "$_container_path" = "$_def_cpath" ]; then
+        if [ "$_host_path" = "$_def_hpath" ] && [ "$_vol_mode" = "$DEFAULT_NAS_MOUNTS" ]; then
+          _is_default=true
+          break
+        fi
+        log_error "host_volumes entry '${_pair}' conflicts with active default_nas_mounts=${DEFAULT_NAS_MOUNTS} mount (${_def_hpath}:${_def_cpath}:${DEFAULT_NAS_MOUNTS}); set default_nas_mounts=none to customize"
+        exit 1
       fi
     done
     if [ "$_is_default" = true ]; then
-      log_warn "host_volumes entry '${_pair}' uses default mount path ${_container_path}; skipped to avoid duplication."
+      _seen_container_paths+="${_container_path}|"
+      log_warn "host_volumes entry '${_pair}' matches active default mount ${_container_path} (${_vol_mode}); skipped to avoid duplication."
       continue
     fi
+    if [ -n "$SOURCE_STAGE_DIR" ] && [ "$DEFAULT_NAS_MOUNTS" != "none" ] && [ -n "$_stage_tarball_dir" ] \
+       && _paths_overlap "$_container_path" "$_stage_tarball_dir"; then
+      log_error "host_volumes container path '${_container_path}' overlaps staged source directory '${_stage_tarball_dir}'"
+      exit 1
+    fi
+    _seen_container_paths+="${_container_path}|"
     _vol_name="host-vol-${_vol_idx}"
+    _escaped_container_path=$(yaml_escape_value "$_container_path")
+    _escaped_host_path=$(yaml_escape_value "$_host_path")
     HOST_VOLUME_MOUNTS+="        - name: ${_vol_name}"$'\n'
-    HOST_VOLUME_MOUNTS+="          mountPath: ${_container_path}"$'\n'
+    HOST_VOLUME_MOUNTS+="          mountPath: \"${_escaped_container_path}\""$'\n'
+    if [ "$_vol_mode" = "ro" ]; then
+      HOST_VOLUME_MOUNTS+="          readOnly: true"$'\n'
+    fi
     HOST_VOLUME_DEFS+="    - name: ${_vol_name}"$'\n'
     HOST_VOLUME_DEFS+="      hostPath:"$'\n'
-    HOST_VOLUME_DEFS+="        path: ${_host_path}"$'\n'
-    HOST_VOLUME_DEFS+="        type: DirectoryOrCreate"$'\n'
+    HOST_VOLUME_DEFS+="        path: \"${_escaped_host_path}\""$'\n'
+    if [ "$_vol_mode" = "ro" ]; then
+      HOST_VOLUME_DEFS+="        type: Directory"$'\n'
+    else
+      HOST_VOLUME_DEFS+="        type: DirectoryOrCreate"$'\n'
+    fi
     _vol_idx=$(( _vol_idx + 1 ))
   done
   HOST_VOLUME_MOUNTS="${HOST_VOLUME_MOUNTS%$'\n'}"
@@ -665,11 +823,23 @@ fi
 
 # --- Inject extraction of the source tarball from NAS ---
 # SOURCE_STAGE_DIR is the tarball path as seen by the CPU runner (/wl_nas/devops/xxx/source.tar.gz).
-# PPU pods access the same file through the default NAS mount (/mnt/wl_nas), so remap the path prefix.
+# When default_nas_mounts is rw/ro, pods read it via /mnt/wl_nas; when none, mount only the run's staging dir read-only.
+STAGE_VOLUME_MOUNT=""
+STAGE_VOLUME_DEF=""
 if [ -n "$SOURCE_STAGE_DIR" ]; then
-  # NAS path inside the CPU runner container /wl_nas → NAS path inside the PPU pod container /mnt/wl_nas.
-  # Avoid patsub (${var/\/wl_nas\//...}): bash preserves the backslash in \/ within the replacement string.
-  if [[ "$SOURCE_STAGE_DIR" == /wl_nas/* ]]; then
+  if [ "$DEFAULT_NAS_MOUNTS" = "none" ]; then
+    _stage_host_dir="$(dirname "$SOURCE_STAGE_DIR")"
+    _stage_base="$(basename "$SOURCE_STAGE_DIR")"
+    _stage_host_dir=$(_canonicalize_abs_mount_path "SOURCE_STAGE_DIR parent" "$_stage_host_dir")
+    if [[ ! "$_stage_base" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      log_error "Invalid SOURCE_STAGE_DIR filename: '${_stage_base}'"
+      exit 1
+    fi
+    _escaped_stage_host_dir=$(yaml_escape_value "$_stage_host_dir")
+    STAGE_VOLUME_MOUNT="        - name: cluster-stage"$'\n'"          mountPath: /run/cluster-stage"$'\n'"          readOnly: true"
+    STAGE_VOLUME_DEF="    - name: cluster-stage"$'\n'"      hostPath:"$'\n'"        path: \"${_escaped_stage_host_dir}\""$'\n'"        type: Directory"
+    TARBALL_PATH_IN_POD="/run/cluster-stage/${_stage_base}"
+  elif [[ "$SOURCE_STAGE_DIR" == /wl_nas/* ]]; then
     TARBALL_PATH_IN_POD="/mnt/wl_nas/${SOURCE_STAGE_DIR#/wl_nas/}"
   else
     TARBALL_PATH_IN_POD="$SOURCE_STAGE_DIR"
@@ -970,14 +1140,21 @@ fi
 # Generate NAS volumeMounts and volumes in the pod spec dynamically from DEFAULT_NAS_VOLUMES.
 DEFAULT_NAS_VOLUME_MOUNTS=""
 DEFAULT_NAS_VOLUME_DEFS=""
-for _def_entry in "${DEFAULT_NAS_VOLUMES[@]}"; do
+for _def_entry in "${DEFAULT_NAS_VOLUMES[@]+"${DEFAULT_NAS_VOLUMES[@]}"}"; do
   IFS='|' read -r _vname _mpath _hpath <<< "$_def_entry"
   DEFAULT_NAS_VOLUME_MOUNTS+="        - name: ${_vname}"$'\n'
   DEFAULT_NAS_VOLUME_MOUNTS+="          mountPath: ${_mpath}"$'\n'
+  if [ "$DEFAULT_NAS_MOUNTS" = "ro" ]; then
+    DEFAULT_NAS_VOLUME_MOUNTS+="          readOnly: true"$'\n'
+  fi
   DEFAULT_NAS_VOLUME_DEFS+="    - name: ${_vname}"$'\n'
   DEFAULT_NAS_VOLUME_DEFS+="      hostPath:"$'\n'
   DEFAULT_NAS_VOLUME_DEFS+="        path: ${_hpath}"$'\n'
-  DEFAULT_NAS_VOLUME_DEFS+="        type: DirectoryOrCreate"$'\n'
+  if [ "$DEFAULT_NAS_MOUNTS" = "ro" ]; then
+    DEFAULT_NAS_VOLUME_DEFS+="        type: Directory"$'\n'
+  else
+    DEFAULT_NAS_VOLUME_DEFS+="        type: DirectoryOrCreate"$'\n'
+  fi
 done
 DEFAULT_NAS_VOLUME_MOUNTS="${DEFAULT_NAS_VOLUME_MOUNTS%$'\n'}"
 DEFAULT_NAS_VOLUME_DEFS="${DEFAULT_NAS_VOLUME_DEFS%$'\n'}"
@@ -1095,6 +1272,7 @@ ${SECURITY_CONTEXT_YAML}
         - name: dshm
           mountPath: /dev/shm
 ${DEFAULT_NAS_VOLUME_MOUNTS}
+${STAGE_VOLUME_MOUNT}
 ${HOST_VOLUME_MOUNTS}
 ${MASTER_VOLUME_MOUNTS}
   volumes:
@@ -1103,6 +1281,7 @@ ${MASTER_VOLUME_MOUNTS}
         medium: Memory
         sizeLimit: ${SHM_SIZE_LIMIT}
 ${DEFAULT_NAS_VOLUME_DEFS}
+${STAGE_VOLUME_DEF}
 ${HOST_VOLUME_DEFS}
 ${MASTER_VOLUME_DEFS}
 POD_EOF
