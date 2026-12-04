@@ -662,8 +662,8 @@ class StagingTests(unittest.TestCase):
 
     def test_ci_master_evidence_cleanup_stays_within_its_owned_directory(self):
         step = next(step for step in self.master_job()["steps"] if step["name"] == "Remove master execution evidence")
-        prefix = str(self.root / "master-ci-")
-        script = step["run"].replace("/wl_nas/devops/master-ci-", prefix)
+        prefix = str(self.root / "master-ci-123-1-")
+        script = step["run"].replace("/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/master-ci-", prefix)
         owned = self.root / "master-ci-123-1-ABC123"
         other = self.root / "other-proof"
         for path in (owned, other):
