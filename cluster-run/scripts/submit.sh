@@ -1189,19 +1189,20 @@ mkdir -p "$RUN_DIR_HOST" && chmod 0777 "$RUN_DIR_HOST" || {
   log_error "Unable to provision the run working directory on NAS"
   exit 1
 }
+# Best-effort: historical dmesg/runtime parents may be root-owned on NAS and
+# deny the runner mkdir/chmod; the in-pod collector/prepare-master then create
+# them as before (root workers), so provisioning must not block submission.
 if [ "$DMESG_POLICY" != "never" ]; then
   _dmesg_host="/wl_nas/devops/dmesg/${RUN_ID}-${RUN_ATTEMPT}/${JOB_NAME}"
-  mkdir -p "$_dmesg_host" && chmod 0777 "$_dmesg_host" || {
-    log_error "Unable to provision the dmesg directory on NAS"
-    exit 1
-  }
+  if ! { mkdir -p "$_dmesg_host" && chmod 0777 "$_dmesg_host"; } 2>/dev/null; then
+    log_warn "dmesg directory provisioning skipped (NAS DAC); collector creates it in-pod"
+  fi
 fi
 if [ "$MASTER_MULTI" = true ]; then
   _runtime_host="/wl_nas/devops/runtime/master/${MASTER_JOB_ID}"
-  mkdir -p "$_runtime_host" && chmod 0777 "$_runtime_host" || {
-    log_error "Unable to provision the master runtime directory on NAS"
-    exit 1
-  }
+  if ! { mkdir -p "$_runtime_host" && chmod 0777 "$_runtime_host"; } 2>/dev/null; then
+    log_warn "master runtime provisioning skipped (NAS DAC); prepare-master creates it runner-side"
+  fi
 fi
 
 POLICY_VOLUME_MOUNTS=""
