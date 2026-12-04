@@ -538,7 +538,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          directory="$(mktemp -d "/wl_nas/devops/master-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXXXX")"
+          directory="$(mktemp -d "/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/master-ci-XXXXXXXX")"
           printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
 
       - name: Launch two-node master lifecycle fixture
@@ -626,7 +626,7 @@ jobs:
           PROOF_DIR: ${{ steps.proof.outputs.directory }}
         run: |
           set -euo pipefail
-          prefix="/wl_nas/devops/master-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-"
+          prefix="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/master-ci-"
           suffix="${PROOF_DIR#"$prefix"}"
           [[ "$suffix" =~ ^[a-zA-Z0-9]+$ ]]
           test "$PROOF_DIR" = "$prefix$suffix"
@@ -1042,7 +1042,7 @@ jobs:
             fi
             cache_dir="/nas_aisw/vllmci_dgcache/.ci-mount-policy-${CI_RUN_ID}-${CI_RUN_ATTEMPT}"
             touch "$cache_dir/probe" && rm -f "$cache_dir/probe"
-            rm -rf "$cache_dir"
+            find "$cache_dir" -mindepth 1 -delete
             ppu-smi
 
       - name: Assert policy probe result
