@@ -2264,6 +2264,92 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(outputs["deadline"], str(EPOCH + 59 + 120))
         self.assertEqual(outputs["task_racks"], '["rack-a","rack-a"]')
 
+    def test_mount_policy_ro_roots_run_dir_rw_and_explicit_volumes(self):
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script("submit.sh", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(rc, 0, text)
+        spec = self.worker_manifest(0)["spec"]
+        mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+        vols = {v["name"]: v for v in spec["volumes"]}
+        for root in ("/nas_aisw", "/mnt/wl_nas", "/wl_nas"):
+            self.assertIs(mounts[root]["readOnly"], True)
+            self.assertEqual(vols[mounts[root]["name"]]["hostPath"]["type"], "Directory")
+        for view in ("/mnt/wl_nas/devops/77-2", "/wl_nas/devops/77-2"):
+            self.assertNotIn("readOnly", mounts[view])
+            vol = vols[mounts[view]["name"]]["hostPath"]
+            self.assertEqual(vol["path"], "/wl_nas/devops/77-2")
+            self.assertEqual(vol["type"], "DirectoryOrCreate")
+        self.assertNotIn("/mnt/wl_nas/devops/cache/openssh", mounts)
+
+        # Multi-node master + dmesg: action-owned rw mounts appear; ssh cache ro.
+        self.configure([pod(0, scheduled=EPOCH), pod(1, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", INPUT_LAUNCH_MODE="master", INPUT_NNODES="2",
+            INPUT_DMESG_POLICY="always", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(rc, 0, text)
+        spec = self.worker_manifest(0)["spec"]
+        mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+        vols = {v["name"]: v for v in spec["volumes"]}
+        runtime = [m for m in mounts if m.startswith(str(self.runtime))]
+        self.assertEqual(len(runtime), 1)
+        self.assertNotIn("readOnly", mounts[runtime[0]])
+        self.assertEqual(vols[mounts[runtime[0]]["name"]]["hostPath"]["type"], "DirectoryOrCreate")
+        dmesg = f"/mnt/wl_nas/devops/dmesg/77-2/{outputs['job_name']}"
+        self.assertNotIn("readOnly", mounts[dmesg])
+        cache_path = f"{self.root}/cache/openssh"
+        self.assertIs(mounts[cache_path]["readOnly"], True)
+        self.assertEqual(vols[mounts[cache_path]["name"]]["hostPath"]["type"], "Directory")
+
+        # Explicit declarations: rw under /nas_aisw (shared cache), ro submount,
+        # legacy two-part, spaces/'=' paths, and identical ro root dedup.
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2",
+            INPUT_HOST_VOLUMES="/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw,"
+                               "/data/in:/mnt/in:ro,/data/model cache:/mnt/model cache,"
+                               "/data/model=v1:/mnt/models=v1,/nas_aisw:/nas_aisw:ro")
+        self.assertEqual(rc, 0, text)
+        spec = self.worker_manifest(0)["spec"]
+        mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+        vols = {v["name"]: v for v in spec["volumes"]}
+        self.assertEqual(sum(1 for m in mounts if m == "/nas_aisw"), 1)
+        self.assertNotIn("readOnly", mounts["/nas_aisw/vllmci_dgcache"])
+        self.assertEqual(vols[mounts["/nas_aisw/vllmci_dgcache"]["name"]]["hostPath"]["type"], "DirectoryOrCreate")
+        self.assertIs(mounts["/mnt/in"]["readOnly"], True)
+        self.assertEqual(vols[mounts["/mnt/in"]["name"]]["hostPath"]["type"], "Directory")
+        self.assertNotIn("readOnly", mounts["/mnt/model cache"])
+        self.assertEqual(vols[mounts["/mnt/models=v1"]["name"]]["hostPath"]["path"], "/data/model=v1")
+
+    def test_mount_policy_rejects_invalid_declarations(self):
+        bad_cases = [
+            {"INPUT_HOST_VOLUMES": "/nas_aisw:/nas_aisw:rw"},
+            {"INPUT_HOST_VOLUMES": "/wl_nas:/mnt/wl_nas:rw"},
+            {"INPUT_HOST_VOLUMES": "/other:/nas_aisw:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/b:rx"},
+            {"INPUT_HOST_VOLUMES": "/a/../secret:/mnt/secret:ro"},
+            {"INPUT_HOST_VOLUMES": "relative:/mnt/rel:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/mnt/dup:ro,/b:/mnt/./dup:ro"},
+            {"INPUT_HOST_VOLUMES": "/a:/run/cluster/sub:ro"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.shm}:rw"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.shm}/sub:rw"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.runtime}/job-x:rw"},
+            {"INPUT_HOST_VOLUMES": "/a:/mnt/wl_nas/devops/dmesg/77-1/job-x:rw"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.root}/cache/openssh:rw"},
+            {"INPUT_HOST_VOLUMES": "/a:/mnt/wl_nas/devops/77-2:rw"},
+            {"INPUT_HOST_VOLUMES": "/a:/wl_nas/devops/77-2:rw"},
+            {"INPUT_HOST_VOLUMES": "/a:/workspace/source:ro", "SOURCE_STAGE_DIR": "/wl_nas/devops/77-2/job-x/source.tar.gz"},
+            {"INPUT_HOST_VOLUMES": "/a:/mnt/wl_nas/devops/77-2/job-x:ro", "SOURCE_STAGE_DIR": "/wl_nas/devops/77-2/job-x/source.tar.gz"},
+            {"INPUT_HOST_VOLUMES": "/a:/mnt/in:ro", "SOURCE_STAGE_DIR": "/wl_nas/devops/77-2/job-x/source.tar.gz", "INPUT_SOURCE_DIR": "relative-source"},
+        ]
+        for env_overrides in bad_cases:
+            with self.subTest(env=env_overrides):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.configure([pod(0, scheduled=EPOCH)])
+                rc, outputs, _ = self.run_script("submit.sh", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2", **env_overrides)
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(outputs["job_status"], "failed")
+                self.assertFalse(any(call["args"][0] == "create" for call in self.calls("kubectl")))
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--fake":
