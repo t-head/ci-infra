@@ -1778,7 +1778,9 @@ class LifecycleTests(unittest.TestCase):
         self.assert_reported(outputs, "cancelled", 2)
         self.secret()
         directory = Path(outputs["master_runtime_dir"])
-        directory.mkdir(parents=True)
+        # submit provisions the runtime dir runner-side; the test only needs it
+        # to exist with a marker so cleanup must remove it.
+        directory.mkdir(parents=True, exist_ok=True)
         (directory / "marker").touch()
         rc, cleaned, text = self.run_script(
             "cleanup.sh", INPUT_LAUNCH_MODE="master", INPUT_NNODES="2", MASTER_RUNTIME_DIR=str(directory),
