@@ -1025,23 +1025,31 @@ jobs:
           command: |
             set -euo pipefail
             run_dir="/mnt/wl_nas/devops/${CI_RUN_ID}-${CI_RUN_ATTEMPT}"
-            touch "$run_dir/.policy-probe" && rm -f "$run_dir/.policy-probe"
-            touch "/wl_nas/devops/${CI_RUN_ID}-${CI_RUN_ATTEMPT}/.policy-probe" && rm -f "/wl_nas/devops/${CI_RUN_ID}-${CI_RUN_ATTEMPT}/.policy-probe"
-            if touch /nas_aisw/.ci-policy-probe 2>/dev/null; then
+            touch "$run_dir/.policy-probe"
+            rm -f "$run_dir/.policy-probe"
+            touch "/wl_nas/devops/${CI_RUN_ID}-${CI_RUN_ATTEMPT}/.policy-probe"
+            rm -f "/wl_nas/devops/${CI_RUN_ID}-${CI_RUN_ATTEMPT}/.policy-probe"
+            test -d /nas_aisw
+            if touch /nas_aisw/.ci-policy-probe 2>/tmp/ro-probe-err; then
               echo "nas_aisw root unexpectedly writable"
               exit 1
             fi
-            if touch /mnt/wl_nas/devops/github/.ci-policy-probe 2>/dev/null; then
+            grep -q 'Read-only file system' /tmp/ro-probe-err
+            test -d /mnt/wl_nas/devops/github
+            if touch /mnt/wl_nas/devops/github/.ci-policy-probe 2>/tmp/ro-probe-err; then
               echo "undeclared shared directory unexpectedly writable"
               exit 1
             fi
+            grep -q 'Read-only file system' /tmp/ro-probe-err
             test -d /nas_aisw/datasets
-            if touch /mnt/datasets-ro/.ci-policy-probe 2>/dev/null; then
+            if touch /mnt/datasets-ro/.ci-policy-probe 2>/tmp/ro-probe-err; then
               echo "explicit ro mount unexpectedly writable"
               exit 1
             fi
+            grep -q 'Read-only file system' /tmp/ro-probe-err
             cache_dir="/nas_aisw/vllmci_dgcache/.ci-mount-policy-${CI_RUN_ID}-${CI_RUN_ATTEMPT}"
-            touch "$cache_dir/probe" && rm -f "$cache_dir/probe"
+            touch "$cache_dir/probe"
+            rm -f "$cache_dir/probe"
             find "$cache_dir" -mindepth 1 -delete
             ppu-smi
 

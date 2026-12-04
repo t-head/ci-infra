@@ -296,6 +296,9 @@ class LifecycleTests(unittest.TestCase):
                 .replace("/wl_nas/devops/runtime/master", str(self.runtime))
                 .replace("/mnt/wl_nas/devops/cache", str(self.root / "cache"))
                 .replace("/wl_nas/devops/cache", str(self.root / "cache"))
+                .replace("/wl_nas/devops/dmesg", str(self.root / "dmesg"))
+                .replace("/mnt/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}", str(self.root / "rundir-mnt"))
+                .replace("/wl_nas/devops/${RUN_ID}-${RUN_ATTEMPT}", str(self.root / "rundir"))
                 .replace("/dev/shm", str(self.shm)))
 
     def stop_processes(self):
@@ -2274,10 +2277,10 @@ class LifecycleTests(unittest.TestCase):
         for root in ("/nas_aisw", "/mnt/wl_nas", "/wl_nas"):
             self.assertIs(mounts[root]["readOnly"], True)
             self.assertEqual(vols[mounts[root]["name"]]["hostPath"]["type"], "Directory")
-        for view in ("/mnt/wl_nas/devops/77-2", "/wl_nas/devops/77-2"):
+        for view in (str(self.root / "rundir-mnt"), str(self.root / "rundir")):
             self.assertNotIn("readOnly", mounts[view])
             vol = vols[mounts[view]["name"]]["hostPath"]
-            self.assertEqual(vol["path"], "/wl_nas/devops/77-2")
+            self.assertEqual(vol["path"], str(self.root / "rundir"))
             self.assertEqual(vol["type"], "DirectoryOrCreate")
         self.assertNotIn("/mnt/wl_nas/devops/cache/openssh", mounts)
 
@@ -2294,11 +2297,11 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(len(runtime), 1)
         self.assertNotIn("readOnly", mounts[runtime[0]])
         self.assertEqual(vols[mounts[runtime[0]]["name"]]["hostPath"]["type"], "DirectoryOrCreate")
-        dmesg = f"/mnt/wl_nas/devops/dmesg/77-2/{outputs['job_name']}"
+        dmesg = f"/mnt{self.root}/dmesg/77-2/{outputs['job_name']}"
         self.assertNotIn("readOnly", mounts[dmesg])
         cache_path = f"{self.root}/cache/openssh"
         self.assertIs(mounts[cache_path]["readOnly"], True)
-        self.assertEqual(vols[mounts[cache_path]["name"]]["hostPath"]["type"], "Directory")
+        self.assertEqual(vols[mounts[cache_path]["name"]]["hostPath"]["type"], "DirectoryOrCreate")
 
         # Explicit declarations: rw under /nas_aisw (shared cache), ro submount,
         # legacy two-part, spaces/'=' paths, and identical ro root dedup.
@@ -2320,6 +2323,18 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn("readOnly", mounts["/mnt/model cache"])
         self.assertEqual(vols[mounts["/mnt/models=v1"]["name"]]["hostPath"]["path"], "/data/model=v1")
 
+        # Identical ro root declarations deduplicate instead of being rejected
+        # by the policy-subtree overlap guard.
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2",
+            INPUT_HOST_VOLUMES="/wl_nas:/mnt/wl_nas:ro,/wl_nas:/wl_nas:ro")
+        self.assertEqual(rc, 0, text)
+        spec = self.worker_manifest(0)["spec"]
+        mounts = {m["mountPath"]: m for m in spec["containers"][0]["volumeMounts"]}
+        self.assertEqual(sum(1 for m in mounts if m == "/mnt/wl_nas"), 1)
+        self.assertEqual(sum(1 for m in mounts if m == "/wl_nas"), 1)
+
     def test_mount_policy_rejects_invalid_declarations(self):
         bad_cases = [
             {"INPUT_HOST_VOLUMES": "/nas_aisw:/nas_aisw:rw"},
@@ -2333,13 +2348,21 @@ class LifecycleTests(unittest.TestCase):
             {"INPUT_HOST_VOLUMES": f"/a:{self.shm}:rw"},
             {"INPUT_HOST_VOLUMES": f"/a:{self.shm}/sub:rw"},
             {"INPUT_HOST_VOLUMES": f"/a:{self.runtime}/job-x:rw"},
-            {"INPUT_HOST_VOLUMES": "/a:/mnt/wl_nas/devops/dmesg/77-1/job-x:rw"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.root}/dmesg/77-1/job-x:rw"},
             {"INPUT_HOST_VOLUMES": f"/a:{self.root}/cache/openssh:rw"},
-            {"INPUT_HOST_VOLUMES": "/a:/mnt/wl_nas/devops/77-2:rw"},
-            {"INPUT_HOST_VOLUMES": "/a:/wl_nas/devops/77-2:rw"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.root}/rundir-mnt:rw"},
+            {"INPUT_HOST_VOLUMES": f"/a:{self.root}/rundir:rw"},
             {"INPUT_HOST_VOLUMES": "/a:/workspace/source:ro", "SOURCE_STAGE_DIR": "/wl_nas/devops/77-2/job-x/source.tar.gz"},
             {"INPUT_HOST_VOLUMES": "/a:/mnt/wl_nas/devops/77-2/job-x:ro", "SOURCE_STAGE_DIR": "/wl_nas/devops/77-2/job-x/source.tar.gz"},
             {"INPUT_HOST_VOLUMES": "/a:/mnt/in:ro", "SOURCE_STAGE_DIR": "/wl_nas/devops/77-2/job-x/source.tar.gz", "INPUT_SOURCE_DIR": "relative-source"},
+            {"INPUT_HOST_VOLUMES": "/wl_nas:/data:rw"},
+            {"INPUT_HOST_VOLUMES": "/:/data:rw"},
+            {"INPUT_HOST_VOLUMES": "/nas_aisw:/data:rw"},
+            {"INPUT_HOST_VOLUMES": f"{self.runtime}/job-x:/data:rw"},
+            {"INPUT_HOST_VOLUMES": f"{self.root}/cache/openssh:/data:rw"},
+            {"INPUT_HOST_VOLUMES": "/a:/mnt/in:ro", "SOURCE_STAGE_DIR": "/wl_nas/devops/77-2/job-x/source.tar.gz", "INPUT_SOURCE_DIR": "/nas_aisw/source"},
+            {"CONTAINER_OPTIONS": "privileged: true"},
+            {"CONTAINER_OPTIONS": "cap_add: SYS_PTRACE,SYS_ADMIN"},
         ]
         for env_overrides in bad_cases:
             with self.subTest(env=env_overrides):
