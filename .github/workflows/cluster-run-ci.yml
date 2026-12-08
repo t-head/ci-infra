@@ -674,7 +674,7 @@ jobs:
             expected_gib: 256
           - board_type: OAM-810E
             expected_cores: 11
-            expected_gib: 112
+            expected_gib: 100
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest

@@ -1388,7 +1388,7 @@ class LifecycleTests(unittest.TestCase):
                                 for item in container["env"]))
             self.assertEqual(container["resources"]["limits"]["alibabacloud.com/ppu"], "8")
             self.assertEqual(container["resources"]["limits"]["cpu"], "88")
-            self.assertEqual(container["resources"]["limits"]["memory"], "896Gi")
+            self.assertEqual(container["resources"]["limits"]["memory"], "800Gi")
             mounts = {item["mountPath"]: item for item in container["volumeMounts"]}
             self.assertIn("/run/cluster-config", mounts)
             self.assertIs(mounts["/run/cluster-config"]["readOnly"], True)
@@ -2041,12 +2041,12 @@ class LifecycleTests(unittest.TestCase):
                     self.assertEqual(spec["nodeSelector"], {"board-type": expected_board, "pool": "fixture"})
                     resources = spec["containers"][0]["resources"]
                     self.assertEqual(resources["limits"]["cpu"], str(min(cards * 11, 176)))
-                    self.assertEqual(resources["limits"]["memory"], str(min(cards * 112, 1600)) + "Gi")
+                    self.assertEqual(resources["limits"]["memory"], str(min(cards * 100, 1600)) + "Gi")
                     for key in ("limits", "requests"):
                         self.assertEqual(resources[key]["alibabacloud.com/ppu"], str(cards))
 
     def test_810e_board_alias_preserves_explicit_limits(self):
-        for options, cpu, memory in (("cpus: 500m", "500m", "896Gi"),
+        for options, cpu, memory in (("cpus: 500m", "500m", "800Gi"),
                                      ("memory: 64Gi", "88", "64Gi"),
                                      ("cpus: 1.5\nmemory: 64Gi", "1.5", "64Gi")):
             with self.subTest(options=options):

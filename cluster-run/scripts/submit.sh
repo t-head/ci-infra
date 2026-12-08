@@ -577,11 +577,11 @@ if [ -z "$MEMORY" ]; then
       MEMORY_MAX_GI=2048
       ;;
     OAM-810E|ZW-810E|"")
-      MEMORY_PER_PPU_GI=112
-      # Cap below the 1792Gi physical memory of 810E nodes: kubelet system-reserved
-      # leaves ~1743Gi allocatable, so a 16-card whole-node job requesting 1792Gi
-      # never fits and gang scheduling deadlocks. 1600Gi leaves headroom on the
-      # smallest 810E node while partial-node jobs (<=14 cards) stay unchanged.
+      MEMORY_PER_PPU_GI=100
+      # Per-card share of the whole-node cap (1600Gi / 16 cards) so a 16-card
+      # job requests exactly the cap. The cap stays below node allocatable to
+      # leave headroom for daemons and co-tenant jobs; requesting the full
+      # physical memory would deadlock gang scheduling.
       MEMORY_MAX_GI=1600
       ;;
     *)

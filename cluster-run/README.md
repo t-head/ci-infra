@@ -327,11 +327,12 @@ reports the per-worker values in rank order.
 
 When `cpus` or `memory` is not set, limits are computed per card and then capped:
 `ZW-M890P` uses 31 cores and 256Gi (memory capped at 2048Gi), while `OAM-810E`
-(including `ZW-810E`) uses 11 cores and 112Gi, with memory capped at
-`min(cards * 112, 1600)Gi`. The 1600Gi cap stays below the ~1743Gi allocatable on
-the smallest 810E node (kubelet system-reserved), so a 16-card whole-node job no
-longer requests more memory than fits and deadlock gang scheduling; partial-node
-jobs (<=14 cards) are unchanged. To request more, set `container_options.memory`
+(including `ZW-810E`) uses 11 cores and 100Gi, with memory capped at
+`min(cards * 100, 1600)Gi`. The 810E per-card values are the whole-node caps
+(176 cores / 1600Gi) divided evenly over 16 cards, so a whole-node job requests
+exactly the caps. The caps stay below node allocatable, leaving headroom for
+daemons and co-tenant jobs so whole-node jobs never deadlock gang scheduling.
+To request more, set `container_options.memory`
 explicitly — the cap only applies to the auto-computed default.
 Without a `board-type` selector, `OAM-810E` values are used.
 Board equivalence affects resource defaults only; node selection retains the supplied label value.
