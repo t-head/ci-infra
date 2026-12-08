@@ -1188,7 +1188,9 @@ for _def_entry in "${DEFAULT_NAS_VOLUMES[@]}"; do
   DEFAULT_NAS_VOLUME_DEFS+="    - name: ${_vname}"$'\n'
   DEFAULT_NAS_VOLUME_DEFS+="      hostPath:"$'\n'
   DEFAULT_NAS_VOLUME_DEFS+="        path: ${_hpath}"$'\n'
-  DEFAULT_NAS_VOLUME_DEFS+="        type: Directory"$'\n'
+  # DirectoryOrCreate: nodes without the NAS mount point must still start the
+  # pod (empty ro dir); Directory would FailedMount them into ContainerCreating.
+  DEFAULT_NAS_VOLUME_DEFS+="        type: DirectoryOrCreate"$'\n'
 done
 DEFAULT_NAS_VOLUME_MOUNTS="${DEFAULT_NAS_VOLUME_MOUNTS%$'\n'}"
 DEFAULT_NAS_VOLUME_DEFS="${DEFAULT_NAS_VOLUME_DEFS%$'\n'}"

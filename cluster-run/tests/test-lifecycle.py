@@ -2278,7 +2278,7 @@ class LifecycleTests(unittest.TestCase):
         vols = {v["name"]: v for v in spec["volumes"]}
         for root in ("/nas_aisw", "/mnt/wl_nas", "/wl_nas"):
             self.assertIs(mounts[root]["readOnly"], True)
-            self.assertEqual(vols[mounts[root]["name"]]["hostPath"]["type"], "Directory")
+            self.assertEqual(vols[mounts[root]["name"]]["hostPath"]["type"], "DirectoryOrCreate")
         for view in (str(self.root / "rundir-mnt"), str(self.root / "rundir")):
             self.assertNotIn("readOnly", mounts[view])
             vol = vols[mounts[view]["name"]]["hostPath"]

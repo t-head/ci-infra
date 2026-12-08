@@ -147,6 +147,10 @@ input to widen it:
 | `/mnt/wl_nas/devops/cache/openssh/` | read-only | `master` mode (cache hits still work; backfill degrades) |
 | anything else | `:ro` / `:rw` per declaration | explicit `host_volumes` entry |
 
+Root mounts use `hostPath.type: DirectoryOrCreate` so nodes without a NAS mount
+point still start the pod (an empty read-only directory); explicit `:ro`
+declarations use `Directory` and require the source to exist.
+
 The policy binds non-privileged workers. `container_options.privileged: true` is an
 explicit, workflow-author-approved exit from the mount boundary (privileged containers
 can remount binds); for non-privileged workers `cap_add` rejects `SYS_ADMIN`,
