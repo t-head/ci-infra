@@ -677,6 +677,12 @@ class StagingTests(unittest.TestCase):
         self.assertFalse(owned.exists())
         self.assertTrue(other.exists())
 
+    def test_ci_master_fixture_creates_run_parent_before_mktemp(self):
+        step = next(step for step in self.master_job()["steps"] if step["name"] == "Prepare master execution evidence")
+        run = step["run"]
+        self.assertIn('mkdir -p "/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"', run)
+        self.assertLess(run.index("mkdir -p"), run.index("mktemp -d"))
+
     def test_ci_master_secret_authorization_denial_fails_instead_of_skipping(self):
         self.fake("kubectl")
         self.fake("timeout")

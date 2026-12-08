@@ -538,6 +538,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p "/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          chmod 0777 "/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" 2>/dev/null || true
           directory="$(mktemp -d "/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/master-ci-XXXXXXXX")"
           printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
 

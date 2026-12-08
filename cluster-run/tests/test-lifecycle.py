@@ -2337,6 +2337,44 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(sum(1 for m in mounts if m == "/mnt/wl_nas"), 1)
         self.assertEqual(sum(1 for m in mounts if m == "/wl_nas"), 1)
 
+    def test_mount_policy_privileged_exit_and_capability_normalization(self):
+        # privileged is a retained, author-approved exit from the mount boundary.
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", CONTAINER_OPTIONS="privileged: true", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(rc, 0, text)
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script(
+            "submit.sh", CONTAINER_OPTIONS="privileged: true\ncap_add: SYS_ADMIN",
+            GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(rc, 0, text)
+        # Non-privileged workers cannot gain mount-administration capabilities,
+        # regardless of case, prefix or list position.
+        for caps in ("sys_admin", "CAP_SYS_ADMIN", "ALL", "SYS_PTRACE, sys_admin"):
+            with self.subTest(caps=caps):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.configure([pod(0, scheduled=EPOCH)])
+                rc, outputs, text = self.run_script(
+                    "submit.sh", CONTAINER_OPTIONS=f"cap_add: {caps}",
+                    GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(any(call["args"][0] == "create" for call in self.calls("kubectl")))
+
+    def test_mount_policy_run_dir_preexisting_ownership(self):
+        # Pre-existing 0777 run dir (sibling job, other UID): no chmod, writability ok.
+        rundir = self.root / "rundir"
+        rundir.mkdir()
+        rundir.chmod(0o777)
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script("submit.sh", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(rc, 0, text)
+        # Pre-existing non-writable run dir must fail fast instead of chmod EPERM.
+        rundir.chmod(0o555)
+        self.configure([pod(0, scheduled=EPOCH)])
+        rc, outputs, text = self.run_script("submit.sh", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
+        self.assertNotEqual(rc, 0)
+        rundir.chmod(0o777)
+
     def test_mount_policy_rejects_invalid_declarations(self):
         bad_cases = [
             {"INPUT_HOST_VOLUMES": "/nas_aisw:/nas_aisw:rw"},
@@ -2363,8 +2401,12 @@ class LifecycleTests(unittest.TestCase):
             {"INPUT_HOST_VOLUMES": f"{self.runtime}/job-x:/data:rw"},
             {"INPUT_HOST_VOLUMES": f"{self.root}/cache/openssh:/data:rw"},
             {"INPUT_HOST_VOLUMES": "/a:/mnt/in:ro", "SOURCE_STAGE_DIR": "/wl_nas/devops/77-2/job-x/source.tar.gz", "INPUT_SOURCE_DIR": "/nas_aisw/source"},
-            {"CONTAINER_OPTIONS": "privileged: true"},
             {"CONTAINER_OPTIONS": "cap_add: SYS_PTRACE,SYS_ADMIN"},
+            {"CONTAINER_OPTIONS": "cap_add: sys_admin"},
+            {"CONTAINER_OPTIONS": "cap_add: CAP_SYS_ADMIN"},
+            {"CONTAINER_OPTIONS": "cap_add: ALL"},
+            {"CONTAINER_OPTIONS": "cap_add: SYS_PTRACE, sys_admin"},
+            {"INPUT_HOST_VOLUMES": "/a:/b:"},
         ]
         for env_overrides in bad_cases:
             with self.subTest(env=env_overrides):

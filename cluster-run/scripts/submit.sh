@@ -450,22 +450,14 @@ if [ -n "$CONTAINER_OPTIONS" ]; then
   HOST_NETWORK=$(_co_opt_value 'host_network'); HOST_NETWORK="${HOST_NETWORK:-false}"
   DNS_POLICY=$(_co_opt_value 'dns_policy')
   SHM_SIZE=$(_co_opt_value 'shm_size')
-  CAP_ADD=$(_co_opt_value 'cap_add')
+  # Take the whole value after the key: awk '{print $2}' would silently drop
+  # list tokens after a space (e.g. "SYS_PTRACE, sys_admin"), hiding capabilities.
+  CAP_ADD=$(printf '%s\n' "$CONTAINER_OPTIONS" | grep -i "^[[:space:]]*cap_add:" | head -1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d "\"'" || true)
   CPUS=$(_co_opt_value 'cpus'); [ -z "$CPUS" ] && CPUS=$(_co_opt_value 'cpu')
   MEMORY=$(_co_opt_value 'memory')
 
   # Normalize booleans (True/TRUE → true) and validate.
   PRIVILEGED=$(printf '%s' "$PRIVILEGED" | tr '[:upper:]' '[:lower:]')
-  if [ "$PRIVILEGED" = "true" ]; then
-    log_error "container_options: privileged=true is incompatible with the read-only NAS mount policy (privileged containers can remount binds read-write)"
-    exit 1
-  fi
-  case ",${CAP_ADD}," in
-    *,SYS_ADMIN,*)
-      log_error "container_options: cap_add SYS_ADMIN is incompatible with the read-only NAS mount policy"
-      exit 1
-      ;;
-  esac
   HOST_IPC=$(printf '%s' "$HOST_IPC" | tr '[:upper:]' '[:lower:]')
   HOST_NETWORK=$(printf '%s' "$HOST_NETWORK" | tr '[:upper:]' '[:lower:]')
   if [ "$PRIVILEGED" != "true" ] && [ "$PRIVILEGED" != "false" ]; then
@@ -599,6 +591,17 @@ if [ -n "$CAP_ADD" ]; then
       log_error "container_options: cap_add contains an invalid capability name '${_cap}' (e.g. SYS_PTRACE,IPC_LOCK)"
       exit 1
     fi
+    # Mount-administration capabilities would let a non-privileged worker remount
+    # the read-only NAS binds read-write; privileged workloads are an explicit,
+    # workflow-author-approved exit from the mount boundary instead.
+    if [ "$PRIVILEGED" != "true" ]; then
+      case "$_cap" in
+        SYS_ADMIN|CAP_SYS_ADMIN|ALL)
+          log_error "container_options: cap_add ${_cap} is incompatible with the read-only NAS mount policy for non-privileged workers"
+          exit 1
+          ;;
+      esac
+    fi
     CAP_ADD_ITEMS+="            - ${_cap}"$'\n'
   done
   CAP_ADD_ITEMS="${CAP_ADD_ITEMS%$'\n'}"
@@ -718,6 +721,14 @@ if [ -n "$HOST_VOLUMES" ]; then
   for _pair in "${_vol_pairs[@]}"; do
     _pair=$(printf '%s' "$_pair" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     [ -z "$_pair" ] && continue
+    # A trailing empty mode segment (e.g. an empty env expansion) must fail
+    # validation instead of silently defaulting to rw.
+    case "$_pair" in
+      *:)
+        log_error "Invalid host_volumes format: '${_pair}'; empty mount mode segment"
+        exit 1
+        ;;
+    esac
     IFS=':' read -ra _parts <<< "$_pair"
     if [ "${#_parts[@]}" -lt 2 ] || [ "${#_parts[@]}" -gt 3 ]; then
       log_error "Invalid host_volumes format: '${_pair}'; expected /host/path:/container/path[:ro|:rw]"
@@ -1185,8 +1196,17 @@ DEFAULT_NAS_VOLUME_DEFS="${DEFAULT_NAS_VOLUME_DEFS%$'\n'}"
 # Provision policy write directories on the runner side: kubelet-created
 # DirectoryOrCreate dirs would be root-owned 0755 and unwritable for non-root
 # workers. The runner has NAS write access; workers only get the mounts.
-mkdir -p "$RUN_DIR_HOST" && chmod 0777 "$RUN_DIR_HOST" || {
-  log_error "Unable to provision the run working directory on NAS"
+_run_dir_preexisting=false
+[ -d "$RUN_DIR_HOST" ] && _run_dir_preexisting=true
+mkdir -p "$RUN_DIR_HOST" 2>/dev/null || {
+  log_error "Unable to create the run working directory on NAS"
+  exit 1
+}
+if [ "$_run_dir_preexisting" = false ]; then
+  chmod 0777 "$RUN_DIR_HOST" 2>/dev/null || log_warn "run working directory chmod skipped (non-owner)"
+fi
+[ -w "$RUN_DIR_HOST" ] || {
+  log_error "Run working directory exists but is not writable by the runner"
   exit 1
 }
 # Best-effort: historical dmesg/runtime parents may be root-owned on NAS and

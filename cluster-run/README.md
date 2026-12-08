@@ -147,6 +147,11 @@ input to widen it:
 | `/mnt/wl_nas/devops/cache/openssh/` | read-only | `master` mode (cache hits still work; backfill degrades) |
 | anything else | `:ro` / `:rw` per declaration | explicit `host_volumes` entry |
 
+The policy binds non-privileged workers. `container_options.privileged: true` is an
+explicit, workflow-author-approved exit from the mount boundary (privileged containers
+can remount binds); for non-privileged workers `cap_add` rejects `SYS_ADMIN`,
+`CAP_SYS_ADMIN` and `ALL` after normalization.
+
 `host_volumes` accepts `/host/path:/container/path[:ro|:rw]` (mode defaults to `rw`,
 case-insensitive). Read-only mounts use `hostPath.type: Directory` (the directory must
 exist); read-write mounts use `DirectoryOrCreate`. Declarations are validated before
