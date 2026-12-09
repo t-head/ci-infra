@@ -27,7 +27,8 @@ helper scripts and a complete caller example.
 
 ## Repository CI
 
-The `*-ci.yml` workflows exercise the templates above on every change.
-[`cluster-run-ci.yml`](.github/workflows/cluster-run-ci.yml) runs the
-`cluster-run` staging contract tests plus end-to-end scenarios on real PPU
-boards.
+The `*-ci.yml` workflows check the Docker and release templates; they are
+path-scoped and run only when the template directories or workflow files they
+cover change. [`cluster-run-ci.yml`](.github/workflows/cluster-run-ci.yml)
+checks the `cluster-run` action itself with staging contract tests plus
+end-to-end scenarios on real PPU boards.
