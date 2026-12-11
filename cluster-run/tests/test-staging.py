@@ -1260,12 +1260,10 @@ class StagingTests(unittest.TestCase):
         date.chmod(0o755)
         worker = {"metadata": {"name": "fixture-job-worker-0"}}
         resources = ("pods", "svc", "podgroups.scheduling.x-k8s.io")
-        for hang in ("pods", "events", "python3"):
+        for hang in ("pods", "events"):
             with self.subTest(hang=hang):
                 (self.root / "snapshot-started").unlink(missing_ok=True)
                 self.fixture(pods_json=[worker], events=[], hang_snapshot=hang)
-                if hang == "python3":
-                    self.fake("python3")
                 start = time.monotonic()
                 requests = self.cleanup_requests_before_delete(
                     resources, INPUT_LOG_DIR=str(self.root.resolve() / hang), INPUT_NNODES="2",
@@ -1274,16 +1272,33 @@ class StagingTests(unittest.TestCase):
                 self.assertTrue((self.root / "snapshot-started").exists())
                 self.assertFalse((self.root / "snapshot-finished").exists())
                 self.assertEqual([args[1] for args in requests],
-                                 {"pods": ["pods"], "events": ["pods", "events"], "python3": []}[hang])
+                                 {"pods": ["pods"], "events": ["pods", "events"]}[hang])
                 timeouts = [call["args"] for line in (self.root / "calls.jsonl").read_text().splitlines()
                             if (call := json.loads(line))["tool"] == "timeout"]
-                publisher, = [args for args in timeouts if args[2] == "python3"]
-                self.assertEqual(publisher[:5], ["--signal=KILL", "2s", "python3", "-I", "-B"])
+                publisher, = [args for args in timeouts if args[2] == "bash"]
+                self.assertEqual(publisher[:5], ["--signal=KILL", "2s", "bash", "-euo", "pipefail"])
                 self.assertEqual([(args[1], args[4]) for args in timeouts if args[2:4] == ["kubectl", "delete"]],
                                  [("10s", resource) for resource in resources])
                 if hang == "events":
                     snapshot = self.root.resolve() / "events" / "fixture-job" / "pod-status.json"
                     self.assertEqual(json.loads(snapshot.read_text()), worker)
+
+    def test_snapshot_capture_outer_budget_kills_hung_publisher(self):
+        # The single shell publisher hangs; the outer SNAPSHOT_TIMEOUT must kill
+        # it instead of letting it consume the cleanup deletion budget.
+        self.fake("timeout")
+        hanging = self.bin / "bash"
+        hanging.write_text('#!/bin/sh\nexec sleep 30\n')
+        hanging.chmod(0o755)
+        log_dir = self.root.resolve() / "budget-logs"
+        start = time.monotonic()
+        result = subprocess.run(
+            [self.bash, str(ACTION / "scripts" / "report-job.sh"), "--snapshot-capture", "2", "fixture"],
+            env=dict(self.env, INPUT_LOG_DIR=str(log_dir), JOB_NAME="fixture-job"),
+            text=True, capture_output=True, timeout=10)
+        self.assertLess(time.monotonic() - start, 7)
+        self.assertEqual(result.returncode, 137, result.stderr)
+        self.assertFalse((log_dir / "fixture-job" / "pod-status.json").exists())
 
     def test_cleanup_pre_delete_snapshot_writes_when_missing(self):
         self.assert_cleanup_pre_delete_snapshot_writes_when_missing()
