@@ -1135,3 +1135,144 @@ jobs:
           [ "$REPORTED_STATUS" = succeeded ]
           pods="$(kubectl get pods -n "$TEST_NAMESPACE" -l "ppu-job=$REPORTED_NAME" -o name)"
           test -z "$pods"
+
+  # The runner's exec stream can drop before monitor.sh reaches report-job.sh,
+  # so cleanup must capture the worker state itself before deleting the pods.
+  # This job reproduces that shape on a real card: submit a worker, stop before
+  # monitor/report ever run, then let cleanup delete it and check the evidence.
+  snapshot-capture-check:
+    name: Verify pre-deletion capture when the report step never ran
+    needs: checks
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    env:
+      GITHUB_ACTION_PATH: ${{ github.workspace }}/cluster-run
+    steps:
+      - name: Fetch this revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup kubectl
+        shell: bash
+        run: bash "$GITHUB_ACTION_PATH/scripts/setup-kubectl.sh"
+
+      - name: Submit a real worker and stop before monitor and report
+        id: submit
+        shell: bash
+        env:
+          INPUT_IMAGE: ${{ env.WORKER_IMAGE }}
+          INPUT_NAMESPACE: ${{ env.TEST_NAMESPACE }}
+          INPUT_NNODES: "0"
+          INPUT_NPROC_PER_NODE: "1"
+          INPUT_NODE_SELECTOR: board-type=ZW-M890P
+          INPUT_TIMEOUT_MINUTES: "10"
+          INPUT_LAUNCH_MODE: each-node
+          INPUT_SOURCE_DIR: /workspace/source
+          INPUT_DMESG_POLICY: never
+          INPUT_LOG_DIR: ${{ runner.temp }}/cluster-run-snapshot-logs
+          INPUT_COMMAND: |
+            set -euo pipefail
+            ppu-smi
+            sleep 180
+          INPUT_JOB_SUFFIX: snapshot-capture
+          GITHUB_JOB_NAME: ${{ github.job }}
+          MATRIX_JSON: ${{ toJSON(matrix) }}
+          PPU_RUNNER_NAME: ${{ runner.name }}
+          CLUSTER_RUN_KEEPALIVE_SECONDS: "2"
+        run: |
+          set -euo pipefail
+          scripts="$GITHUB_ACTION_PATH/scripts"
+          JOB_NAME="$(bash "$scripts/job-name.sh")"
+          invocation_id="$(cat /proc/sys/kernel/random/uuid)"
+          export JOB_NAME
+          export CLUSTER_RUN_INVOCATION_ID="$invocation_id"
+          bash "$scripts/report-job.sh" --snapshot-clear
+          echo "invocation_id=$invocation_id" >> "$GITHUB_OUTPUT"
+          bash "$scripts/with-log-dir.sh" stage stage.log -- bash "$scripts/stage-source.sh"
+          bash "$scripts/with-log-dir.sh" submit submit.log -- bash "$scripts/submit.sh"
+          echo "assert: submit scheduled a worker"
+          [ "$(sed -n 's/^job_status=//p' "$GITHUB_OUTPUT" | tail -1)" = scheduled ]
+          [ "$(sed -n 's/^workers_submitted=//p' "$GITHUB_OUTPUT" | tail -1)" = true ]
+          echo "assert: worker is running on a real card"
+          kubectl wait --for=jsonpath='{.status.phase}'=Running "pod/$JOB_NAME-worker-0" \
+            -n "$TEST_NAMESPACE" --timeout=180s
+          echo "assert: no report snapshot exists yet"
+          job_dir="$INPUT_LOG_DIR/$JOB_NAME"
+          for file in pod-status.json pod-status-worker-0.json pod-events.json .pod-snapshot-stamp; do
+            test ! -e "$job_dir/$file"
+          done
+
+      - name: Delete the worker through cleanup without a report snapshot
+        id: cleanup
+        if: always() && steps.submit.outputs.job_name != ''
+        shell: bash
+        env:
+          JOB_NAME: ${{ steps.submit.outputs.job_name }}
+          CLUSTER_RUN_INVOCATION_ID: ${{ steps.submit.outputs.invocation_id }}
+          CLUSTER_RUN_SUBMIT_OUTCOME: ${{ steps.submit.outcome }}
+          CLUSTER_RUN_WORKERS_SUBMITTED: ${{ steps.submit.outputs.workers_submitted }}
+          INPUT_NAMESPACE: ${{ env.TEST_NAMESPACE }}
+          INPUT_NNODES: "0"
+          INPUT_CLEANUP_POLICY: always
+          INPUT_LAUNCH_MODE: each-node
+          MASTER_RUNTIME_DIR: ${{ steps.submit.outputs.master_runtime_dir }}
+          INPUT_JOB_STATUS: failed
+          INPUT_WORKFLOW_STATUS: failure
+          SOURCE_STAGE_DIR: ${{ env.SOURCE_STAGE_DIR }}
+          INPUT_LOG_DIR: ${{ runner.temp }}/cluster-run-snapshot-logs
+          SNAPSHOT_TIMEOUT: "12"
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" cleanup cleanup.log -- \
+            bash "$GITHUB_ACTION_PATH/scripts/cleanup.sh"
+          echo "cleanup_seconds=$(( $(date +%s) - start ))" >> "$GITHUB_OUTPUT"
+
+      - name: Assert the evidence captured before deletion
+        if: always() && steps.submit.outputs.job_name != ''
+        shell: bash
+        env:
+          JOB_NAME: ${{ steps.submit.outputs.job_name }}
+          CLUSTER_RUN_INVOCATION_ID: ${{ steps.submit.outputs.invocation_id }}
+          CLEANUP_SECONDS: ${{ steps.cleanup.outputs.cleanup_seconds }}
+          LOG_DIR: ${{ runner.temp }}/cluster-run-snapshot-logs
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; echo "assert: FAILED rc=$rc line=$LINENO"; ls -la "${job_dir:-}" 2>/dev/null || true; exit $rc' ERR
+          job_dir="$LOG_DIR/$JOB_NAME"
+          echo "assert: cleanup kept its own budget (${CLEANUP_SECONDS}s)"
+          [ "$CLEANUP_SECONDS" -le 120 ]
+          echo "assert: capture ran before deletion, not from the report step"
+          grep -q "Pre-deletion pod snapshot (report-job snapshot missing)" "$job_dir/cleanup.log"
+          echo "assert: snapshot files and permissions"
+          for file in pod-status.json pod-status-worker-0.json pod-events.json; do
+            test -s "$job_dir/$file"
+            mode="$(stat -c %a "$job_dir/$file")"
+            [ "${mode: -3}" = 600 ]
+          done
+          dir_mode="$(stat -c %a "$job_dir")"
+          [ "${dir_mode: -3}" = 700 ]
+          echo "assert: stamp is scoped to this run attempt and invocation"
+          [ "$(cat "$job_dir/.pod-snapshot-stamp")" = "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$CLUSTER_RUN_INVOCATION_ID" ]
+          echo "assert: snapshot describes the real worker"
+          jq -e --arg n "$JOB_NAME" '.metadata.name == ($n + "-worker-0")' "$job_dir/pod-status.json"
+          jq -e '.status.containerStatuses[0].imageID != null and (.spec.nodeName | length > 0)' "$job_dir/pod-status.json"
+          jq -e --arg n "$JOB_NAME" '.metadata.name == ($n + "-worker-0")' "$job_dir/pod-status-worker-0.json"
+          echo "assert: events belong to this job and to the captured pod UID"
+          uid="$(jq -r '.metadata.uid' "$job_dir/pod-status.json")"
+          jq -e --arg job "$JOB_NAME" --arg uid "$uid" '
+            type == "array"
+            and all(.[]; .involvedObject.name | startswith($job))
+            and all(.[]; select(.involvedObject.name == ($job + "-worker-0")) | .involvedObject.uid == $uid)
+          ' "$job_dir/pod-events.json"
+          echo "assert: pods cleaned"
+          pods="$(kubectl get pods -n "$TEST_NAMESPACE" -l "ppu-job=$JOB_NAME" -o name)"
+          test -z "$pods"
+          echo "assert: dashboard terminal record"
+          record="/wl_nas/devops/ppu-dashboard/tasks/$JOB_NAME.json"
+          test -s "$record"
+          jq -e '.status == "failed" and (.end_time | length > 0)' "$record"
+          echo "assert: all checks passed"

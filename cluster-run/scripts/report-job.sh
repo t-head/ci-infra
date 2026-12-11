@@ -1,6 +1,214 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Single snapshot implementation (shell + jq, no Python dependency). Pins the
+# checked job directory as cwd, rejects symlinked path components, and writes via
+# an exclusive 0700 mktemp -d staging subdir under umask 077 plus rename, so a
+# payload path cannot be pre-planted in the shared task directory.
+pod_snapshot_jq() {
+  local mode=$1 budget=$2 namespace=$3 stamp=$4 invocation_id=${5:-}
+  local dir=${INPUT_LOG_DIR:-} job=${JOB_NAME:-} workspace part path=""
+  local status_file=pod-status.json events_file=pod-events.json stamp_file=.pod-snapshot-stamp
+  local pods events workers index pod worker_zero="" deadline
+  local LC_ALL=C CDPATH=""
+  local -a parts=()
+
+  snapshot_clear() {
+    local file
+    for file in "$stamp_file" "$events_file" "$status_file" pod-status-worker-*.json .pod-snapfile-*; do
+      if [ -L "$file" ] || [ -f "$file" ]; then
+        rm -f -- "$file" || return 1
+      fi
+    done
+  }
+
+  snapshot_current() {
+    local actual="" has_worker=false file
+    if [ -z "$stamp" ]; then
+      [ ! -L "$status_file" ] && [ -f "$status_file" ]
+      return
+    fi
+    [ ! -L "$stamp_file" ] && [ -f "$stamp_file" ] || return 1
+    if [ ! -L "$status_file" ] && [ -f "$status_file" ]; then
+      has_worker=true
+    else
+      for file in pod-status-worker-*.json; do
+        if [ ! -L "$file" ] && [ -f "$file" ]; then
+          has_worker=true
+          break
+        fi
+      done
+    fi
+    [ "$has_worker" = true ] || return 1
+    # Read to EOF without dropping trailing newlines or accepting NUL bytes.
+    if IFS= read -r -d '' actual < "$stamp_file"; then
+      return 1
+    fi
+    [ "$actual" = "$stamp" ]
+  }
+
+  snapshot_write() {
+    local file=$1 data=$2 stage
+    local -a move=(-f)
+    case "$OSTYPE" in linux*) move+=(-T) ;; darwin*) move+=(-h) ;; esac
+    # mktemp creates the payload exclusively under umask 077, so a pre-planted
+    # target cannot be followed. A single-component source path leaves no
+    # staging directory entry that a shared-directory writer could swap.
+    stage=$(mktemp .pod-snapfile-XXXXXXXX) || return 1
+    if [ ! -L "$stage" ] && [ -f "$stage" ] && printf '%s' "$data" > "$stage" &&
+       [ ! -L "$file" ] && [ ! -d "$file" ] && mv "${move[@]}" -- "$stage" "$file"; then
+      return 0
+    fi
+    rm -f -- "$stage"
+    return 1
+  }
+
+  snapshot_items() {
+    local resource=$1 seconds
+    shift
+    seconds=$(jq -n --argjson deadline "$deadline" '[($deadline - now), 5] | min | select(. > 0)') || return 1
+    [ -n "$seconds" ] || return 1
+    timeout --signal=KILL --foreground "${seconds}s" \
+      kubectl get "$resource" -n "$namespace" "$@" -o json | jq -ce '.items | arrays'
+  }
+
+  # A namespace-wide events dump does not fit the capture budget on a busy
+  # namespace (tens of MB, tens of seconds), so query each involved object
+  # instead: Pods by name and UID, job-level objects by name only.
+  snapshot_events() {
+    local pods=$1 merged='[]' fetched=false name uid out selector
+    while IFS=$'\t' read -r name uid; do
+      [ -n "$name" ] || continue
+      selector="involvedObject.name=$name"
+      [ -z "$uid" ] || selector="$selector,involvedObject.uid=$uid"
+      out=$(snapshot_items events --field-selector "$selector") || continue
+      fetched=true
+      merged=$(jq -cn --argjson acc "$merged" --argjson new "$out" '$acc + $new') || return 1
+    done < <(
+      printf '%s\t\n' "$job"
+      printf '%s\t\n' "$job-ssh"
+      jq -r '.[] | [(.metadata.name // ""), (.metadata.uid // "")] | @tsv' <<< "$pods"
+    )
+    [ "$fetched" = true ] || return 1
+    printf '%s' "$merged"
+  }
+
+  if [ "$mode" != clear ] && ! command -v jq >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ "$mode" = capture ]; then
+    deadline=$(jq -n --arg budget "$budget" 'now + ($budget | tonumber)')
+  fi
+  case "$job" in ''|.|..|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  case "$dir" in /*) ;; *) return 1 ;; esac
+  while [ "$dir" != "${dir%/}" ]; do dir=${dir%/}; done
+  case "$dir/" in /|*//*|*/./*|*/../*|*[[:cntrl:]]*) return 1 ;; esac
+  case "$OSTYPE:$dir" in
+    darwin*:/tmp|darwin*:/tmp/*|darwin*:/var|darwin*:/var/*) dir=/private$dir ;;
+  esac
+  dir=$dir/$job
+  if [ -n "${GITHUB_WORKSPACE:-}" ]; then
+    workspace=$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P) || return 1
+    case "$dir" in "$workspace"|"${workspace%/}"/*) return 1 ;; esac
+  fi
+  umask 077
+  IFS=/ read -ra parts <<< "${dir#/}"
+  cd /
+  for part in "${parts[@]}"; do
+    path=$path/$part
+    [ ! -L "./$part" ] || return 1
+    if [ ! -d "./$part" ]; then
+      [ ! -e "./$part" ] || return 1
+      [ "$mode" != clear ] || return 0
+      mkdir -- "./$part"
+    fi
+    [ ! -L "./$part" ] && cd -P -- "./$part" && [ "$PWD" = "$path" ] || return 1
+  done
+
+  if [ "$mode" = clear ]; then
+    snapshot_clear
+    return
+  elif [ "$mode" = capture ]; then
+    if snapshot_current; then return 0; fi
+    pods=$(snapshot_items pods -l "ppu-job=$job") || return 0
+    if snapshot_current; then return 0; fi
+  else
+    pods=$(jq -ce '.items | arrays')
+  fi
+  # Only this invocation's Pods may produce a snapshot or a stamp; a leftover
+  # Pod carrying the same job label must not pass as current evidence.
+  if [ -n "$invocation_id" ]; then
+    pods=$(jq -ce --arg inv "$invocation_id" '
+      [.[] | select((.metadata.annotations["cluster-run.t-head.cn/invocation-id"] // "") == $inv)]' <<< "$pods") || return 0
+  fi
+
+  snapshot_clear
+  if [ "$mode" = capture ]; then
+    jq -r '.[] | "[cleanup] Pre-deletion pod snapshot (report-job snapshot missing): " + ({
+      pod: .metadata.name, node: .spec.nodeName, phase: .status.phase, pod_reason: .status.reason,
+      deleting: (.metadata.deletionTimestamp != null),
+      containers: [ .status.containerStatuses[]? | {
+        name, waiting_reason: .state.waiting.reason,
+        termination: (.state.terminated | if . == null then null else
+          {reason, exit_code: .exitCode, signal} end)
+      } ]
+    } | tojson)' <<< "$pods"
+  fi
+  workers=$(jq -r '.[] | (.metadata.name // "" | capture("-worker-(?<index>[0-9]+)\\z").index) as $index
+    | "\($index)\t\(.)"' <<< "$pods")
+  while IFS=$'\t' read -r index pod; do
+    [ -n "$index" ] || continue
+    snapshot_write "pod-status-worker-$index.json" "$pod"$'\n'
+    if [ "$index" = 0 ]; then worker_zero=$pod; fi
+  done <<< "$workers"
+  if [ -n "$worker_zero" ]; then snapshot_write "$status_file" "$worker_zero"$'\n'; fi
+  # The stamp marks the snapshot as complete, so it must land last: a timeout
+  # between the two writes has to leave cleanup retrying, not skipping.
+  if [ -n "$stamp" ] && [ -n "$workers" ]; then snapshot_write "$stamp_file" "$stamp"; fi
+
+  if [ "$mode" = capture ] && events=$(snapshot_events "$pods"); then
+    events=$(jq -cs --arg job "$job" '
+      (reduce (.[0][] | select(.metadata.name | type == "string")) as $pod
+        ({}; .[$pod.metadata.name] = ($pod.metadata.uid // ""))) as $uids
+      | ($job + "-worker-") as $prefix
+      | [.[1][] | .involvedObject as $ref | $ref.name as $name
+        | select($name | type == "string")
+        | ($name | startswith($prefix) and (ltrimstr($prefix) | test("^[0-9]+\\z"))) as $is_worker
+        | select($name == $job or $name == ($job + "-ssh") or ($uids | has($name)) or $is_worker)
+        | ($uids[$name] // "") as $uid
+        | ($ref.uid // "") as $ev_uid
+        | select(
+            if ($is_worker or ($ref.kind == "Pod") or ($uids | has($name)))
+            then ($uid != "" and $ev_uid == $uid)
+            else true
+            end
+          )]
+      | sort_by([.lastTimestamp, .eventTime, .metadata.creationTimestamp]
+        | map(select(type == "string" and length > 0)) | first // "") | .[-20:]' <<< "$pods"$'\n'"$events")
+    snapshot_write "$events_file" "$events"$'\n'
+  fi
+}
+
+# Share the snapshot filesystem operations with submit and cleanup. In capture
+# mode the outer timeout bounds even directory traversal, parsing and writes.
+pod_snapshot() {
+  local mode=$1 budget=$2 namespace=${3:-}
+  local run_id=${GITHUB_RUN_ID:-} attempt=${GITHUB_RUN_ATTEMPT:-} invocation_id=${CLUSTER_RUN_INVOCATION_ID:-}
+  local stamp=""
+  if [ -n "$invocation_id" ]; then
+    stamp="$run_id:$attempt:$invocation_id"
+  elif [ -n "$run_id" ]; then
+    stamp="$run_id:$attempt"
+  fi
+  timeout --signal=KILL "${budget}s" bash -euo pipefail -c \
+    "$(declare -f pod_snapshot_jq)"$'\npod_snapshot_jq "$@"' report-job.sh "$mode" "$budget" "$namespace" "$stamp" "$invocation_id"
+}
+
+case "${1:-}" in
+  --snapshot-clear) pod_snapshot clear 12; exit ;;
+  --snapshot-capture) pod_snapshot capture "$2" "$3"; exit ;;
+esac
+
 set_output() {
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
     # In log_dir mode fd 3 is the unredirected console: mask internal handoff
@@ -48,40 +256,7 @@ fi
 # Best-effort pre-deletion worker Pod snapshots for log_dir consumers (imageID
 # provenance checks, OOM/eviction triage). Never blocks reporting or cleanup.
 if [ -n "${INPUT_LOG_DIR:-}" ]; then
-  (
-    umask 077
-    _snap_dir="${INPUT_LOG_DIR%/}/${JOB_NAME}"
-    mkdir -p -- "$_snap_dir" 2>/dev/null || exit 0
-    [ -L "$_snap_dir" ] && exit 0
-    # Clear the previous invocation's snapshots so stale provenance cannot
-    # survive a re-invocation with fewer or no workers.
-    for _old in "$_snap_dir"/pod-status.json "$_snap_dir"/pod-status-worker-*.json; do
-      [ -e "$_old" ] || [ -L "$_old" ] || continue
-      rm -f -- "$_old" 2>/dev/null || true
-    done
-    printf '%s' "$POD_SNAPSHOT" | jq -r '.items[].metadata.name // empty' 2>/dev/null |
-    while IFS= read -r _name; do
-      _idx="${_name##*-worker-}"
-      case "$_idx" in ''|*[!0-9]*) continue ;; esac
-      # Fresh temp files avoid following symlinks/FIFOs at the target path and
-      # guarantee 0600 regardless of any pre-existing file mode.
-      _tmp="$(mktemp "$_snap_dir/.pod-status.XXXXXX" 2>/dev/null)" || continue
-      if printf '%s' "$POD_SNAPSHOT" | jq --arg n "$_name" '.items[] | select(.metadata.name == $n)' > "$_tmp" 2>/dev/null; then
-        chmod 0600 "$_tmp" 2>/dev/null || true
-        mv -f -- "$_tmp" "$_snap_dir/pod-status-worker-${_idx}.json" 2>/dev/null || rm -f -- "$_tmp" 2>/dev/null || true
-        if [ "$_idx" = 0 ]; then
-          _tmp0="$(mktemp "$_snap_dir/.pod-status.XXXXXX" 2>/dev/null)" || continue
-          if cp -- "$_snap_dir/pod-status-worker-0.json" "$_tmp0" 2>/dev/null; then
-            mv -f -- "$_tmp0" "$_snap_dir/pod-status.json" 2>/dev/null || rm -f -- "$_tmp0" 2>/dev/null || true
-          else
-            rm -f -- "$_tmp0" 2>/dev/null || true
-          fi
-        fi
-      else
-        rm -f -- "$_tmp" 2>/dev/null || true
-      fi
-    done
-  ) || true
+  printf '%s' "$POD_SNAPSHOT" | pod_snapshot publish 12 2>/dev/null || true
 fi
 
 QUEUE_START_EPOCH=0

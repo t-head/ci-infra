@@ -59,6 +59,7 @@ set_output "execution_ppu_card_hours" "0.0000"
 set_output "task_pods" ""
 set_output "task_racks" ""
 set_output "task_segments" ""
+set_output "workers_submitted" "false"
 
 FINAL_STATUS="failed"
 WORKERS_SUBMITTED=false
@@ -1294,9 +1295,16 @@ MASTER_ADDR="${JOB_NAME}-worker-0.${JOB_NAME}.${NAMESPACE}.svc.cluster.local"
 [ "$SINGLE_MODE" = true ] && MASTER_ADDR="127.0.0.1"
 
 # --- Create N Pods in a loop ---
-# Mark submission before the first create attempt so a mid-loop failure
-# still snapshots the workers that were already created.
-WORKERS_SUBMITTED=true
+# Invalidate snapshots from any earlier submission using this job directory.
+if [ -n "${INPUT_LOG_DIR:-}" ]; then
+  bash "$_guard_script_dir/report-job.sh" --snapshot-clear 2>/dev/null || true
+fi
+# Mark submission only once a Pod exists, so a failed manifest or a rejected
+# first create takes cleanup's no-workers clearing path instead of querying.
+POD_ANNOTATIONS_YAML=""
+if [ -n "${CLUSTER_RUN_INVOCATION_ID:-}" ]; then
+  POD_ANNOTATIONS_YAML=$'\n'"  annotations:"$'\n'"    cluster-run.t-head.cn/invocation-id: \"${CLUSTER_RUN_INVOCATION_ID}\""
+fi
 for i in $(seq 0 $(( NNODES - 1 ))); do
   if [ "$MASTER_MULTI" = true ]; then
     MASTER_VOLUME_DEFS="    - name: cluster-runtime
@@ -1316,7 +1324,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: ${JOB_NAME}-worker-${i}
-  namespace: ${NAMESPACE}
+  namespace: ${NAMESPACE}${POD_ANNOTATIONS_YAML}
   labels:
 ${POD_LABELS}
     worker-index: "${i}"
@@ -1419,6 +1427,10 @@ POD_EOF
 
   log_info "Creating Pod: ${JOB_NAME}-worker-${i}"
   kube_request create -f "$POD_MANIFEST"
+  if [ "$WORKERS_SUBMITTED" != true ]; then
+    WORKERS_SUBMITTED=true
+    set_output "workers_submitted" "true"
+  fi
 done
 
 log_info "All ${NNODES} worker Pods submitted"

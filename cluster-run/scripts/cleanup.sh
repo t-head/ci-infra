@@ -90,10 +90,9 @@ POD_SELECTOR="ppu-job=$JOB_NAME"
 # Apply a single time limit to cluster cleanup and keep a final force-delete allowance.
 CLEANUP_TIMEOUT=60
 FORCE_RESERVE=10
-CLEANUP_START=$(date +%s)
-CLEANUP_DEADLINE=$((CLEANUP_START + CLEANUP_TIMEOUT))
 CLEANUP_CONFIRMED=true
 PODS_CONFIRMED=false
+SNAPSHOT_TIMEOUT="${SNAPSHOT_TIMEOUT:-12}"
 
 kube_request() {
   local reserve=$1 remaining request_seconds
@@ -104,6 +103,22 @@ kube_request() {
   [ "$request_seconds" -le 10 ] || request_seconds=10
   timeout --signal=KILL "${request_seconds}s" \
     kubectl "$@"
+}
+
+# The runner's exec stream can drop before report-job.sh publishes its snapshots.
+capture_pre_cleanup_pod_snapshot() {
+  [ -n "${INPUT_LOG_DIR:-}" ] || return 0
+  if [ "${CLUSTER_RUN_SUBMIT_OUTCOME:-}" = "skipped" ] \
+    || [ "${CLUSTER_RUN_WORKERS_SUBMITTED:-}" = "false" ] \
+    || { [ -n "${CLUSTER_RUN_SUBMIT_OUTCOME:-}" ] && [ "${CLUSTER_RUN_WORKERS_SUBMITTED:-}" != "true" ]; }; then
+    bash "$_guard_script_dir/report-job.sh" --snapshot-clear 2>/dev/null || true
+    return 0
+  fi
+  # A zero duration would disable timeout entirely.
+  if ! [[ "$SNAPSHOT_TIMEOUT" =~ ^[0-9]+([.][0-9]+)?$ && "$SNAPSHOT_TIMEOUT" =~ [1-9] ]]; then
+    SNAPSHOT_TIMEOUT=12
+  fi
+  bash "$_guard_script_dir/report-job.sh" --snapshot-capture "$SNAPSHOT_TIMEOUT" "$NAMESPACE" 2>/dev/null
 }
 
 cleanup_sleep() {
@@ -143,6 +158,9 @@ kube_delete_retry() {
   return 1
 }
 
+capture_pre_cleanup_pod_snapshot || true
+CLEANUP_START=$(date +%s)
+CLEANUP_DEADLINE=$((CLEANUP_START + CLEANUP_TIMEOUT))
 log_info "Deleting pods: $JOB_NAME (namespace=$NAMESPACE)"
 PENDING_RESOURCES=(pods)
 
