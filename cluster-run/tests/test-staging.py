@@ -1803,6 +1803,101 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 137)
         self.assertTrue(env_file.read_text().endswith("SOURCE_STAGE_DIR=\n"))
 
+    def snapshot_capture_job(self):
+        job = self.workflow["jobs"]["snapshot-capture-check"]
+        self.assertEqual(job["needs"], "checks")
+        self.assertEqual(job["runs-on"], "k8s-runner-group-cpu-thead")
+        self.assertEqual(job["if"], "github.event_name == 'push' || "
+                                   "github.event.pull_request.head.repo.full_name == github.repository")
+        return {step["name"]: step for step in job["steps"]}
+
+    def test_ci_covers_pre_delete_capture_without_report_snapshot(self):
+        steps = self.snapshot_capture_job()
+        submit = next(step for name, step in steps.items() if name.startswith("Submit a real worker"))
+        self.assertIn("scripts/submit.sh", submit["run"])
+        # The dropped-stream shape: monitor and the report publish never run.
+        self.assertNotIn("monitor.sh", submit["run"])
+        self.assertIn("--snapshot-clear", submit["run"])
+        self.assertIn("test ! -e", submit["run"])
+        cleanup = next(step for name, step in steps.items() if name.startswith("Delete the worker"))
+        self.assertIn("scripts/cleanup.sh", cleanup["run"])
+        self.assertEqual(cleanup["env"]["SNAPSHOT_TIMEOUT"], "12")
+        self.assertEqual(cleanup["env"]["INPUT_JOB_STATUS"], "failed")
+        self.assertEqual(cleanup["env"]["CLUSTER_RUN_WORKERS_SUBMITTED"],
+                         "${{ steps.submit.outputs.workers_submitted }}")
+        self.assertIn("steps.submit.outputs.job_name != ''", cleanup["if"])
+        assertions = next(step for name, step in steps.items() if name.startswith("Assert the evidence"))
+        for needle in ("pod-status.json", "pod-status-worker-0.json", "pod-events.json",
+                       ".pod-snapshot-stamp", "Pre-deletion pod snapshot (report-job snapshot missing)",
+                       "involvedObject.uid == $uid", "kubectl get pods", "CLEANUP_SECONDS"):
+            self.assertIn(needle, assertions["run"])
+        self.assertIn("LOG_DIR", assertions["env"])
+
+    def test_ci_capture_assertions_accept_real_evidence_and_reject_gaps(self):
+        steps = self.snapshot_capture_job()
+        script = next(step["run"] for name, step in steps.items() if name.startswith("Assert the evidence"))
+        script = script.replace("/wl_nas/devops", str(self.nas))
+        self.fake("kubectl")
+        self.fixture(pods="")
+        stat = self.bin / "stat"
+        stat.write_text("#!/usr/bin/env python3\n"
+                        "import os, sys\n"
+                        "args = sys.argv[1:]\n"
+                        "fmt = args[args.index('-c') + 1]\n"
+                        "mode = os.stat(args[-1]).st_mode & 0o7777\n"
+                        "print(format(mode, 'o') if fmt == '%a' else str(mode))\n")
+        stat.chmod(0o755)
+
+        log_dir = self.root / "logs"
+        job_dir = log_dir / "fixture-job"
+        job_dir.mkdir(parents=True)
+        job_dir.chmod(0o700)
+        worker = {"metadata": {"name": "fixture-job-worker-0", "uid": "uid-1"},
+                  "spec": {"nodeName": "fixture-node"},
+                  "status": {"phase": "Running", "containerStatuses": [
+                      {"name": "worker", "imageID": "docker-pullable://fixture@sha256:abc"}]}}
+        events = [{"involvedObject": {"name": "fixture-job-worker-0", "uid": "uid-1"}, "reason": "Started"}]
+        marker = "[cleanup] Pre-deletion pod snapshot (report-job snapshot missing): {\"pod\": \"fixture-job-worker-0\"}"
+        record_dir = self.nas / "ppu-dashboard" / "tasks"
+        record_dir.mkdir(parents=True)
+        record = record_dir / "fixture-job.json"
+
+        def write_evidence():
+            for name, payload in (("pod-status.json", worker), ("pod-status-worker-0.json", worker),
+                                  ("pod-events.json", events)):
+                path = job_dir / name
+                path.write_text(json.dumps(payload) + "\n")
+                path.chmod(0o600)
+            (job_dir / ".pod-snapshot-stamp").write_text("1234:1:inv-1")
+            (job_dir / "cleanup.log").write_text(marker + "\n")
+            record.write_text(json.dumps({"status": "failed", "end_time": "2026-12-11T00:00:00+0000"}))
+
+        env = dict(self.env, LOG_DIR=str(log_dir), JOB_NAME="fixture-job",
+                   CLUSTER_RUN_INVOCATION_ID="inv-1", CLEANUP_SECONDS="20", TEST_NAMESPACE="fixture")
+        write_evidence()
+        result = self.shell(script, env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        def break_evidence(change):
+            write_evidence()
+            change()
+            result = self.shell(script, env)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        for name in ("pod-status.json", "pod-status-worker-0.json", "pod-events.json", ".pod-snapshot-stamp"):
+            break_evidence(lambda name=name: (job_dir / name).unlink())
+        break_evidence(lambda: (job_dir / "cleanup.log").write_text("[cleanup] Deleting pods\n"))
+        break_evidence(lambda: (job_dir / ".pod-snapshot-stamp").write_text("1234:1:other-invocation"))
+        break_evidence(lambda: (job_dir / "pod-status.json").chmod(0o644))
+        break_evidence(lambda: (job_dir / "pod-events.json").write_text(json.dumps(
+            [{"involvedObject": {"name": "fixture-job-worker-0", "uid": "recycled-uid"}}]) + "\n"))
+        break_evidence(lambda: (job_dir / "pod-events.json").write_text(json.dumps(
+            [{"involvedObject": {"name": "other-job-worker-0", "uid": "uid-1"}}]) + "\n"))
+        break_evidence(lambda: record.write_text(json.dumps({"status": "running", "end_time": ""})))
+        write_evidence()
+        result = self.shell(script, dict(env, CLEANUP_SECONDS="200"))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_yaml_inline_bash_syntax(self):
         scripts = [step["run"] for step in self.action["runs"]["steps"] if "run" in step]
         scripts += [step["run"] for job in self.workflow["jobs"].values()
