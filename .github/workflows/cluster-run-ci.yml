@@ -1149,7 +1149,6 @@ jobs:
       image: ghcr.io/actions/actions-runner:latest
     env:
       GITHUB_ACTION_PATH: ${{ github.workspace }}/cluster-run
-      SNAPSHOT_LOG_DIR: ${{ runner.temp }}/cluster-run-snapshot-logs
     steps:
       - name: Fetch this revision
         uses: actions/checkout@v4
@@ -1173,7 +1172,7 @@ jobs:
           INPUT_LAUNCH_MODE: each-node
           INPUT_SOURCE_DIR: /workspace/source
           INPUT_DMESG_POLICY: never
-          INPUT_LOG_DIR: ${{ env.SNAPSHOT_LOG_DIR }}
+          INPUT_LOG_DIR: ${{ runner.temp }}/cluster-run-snapshot-logs
           INPUT_COMMAND: |
             set -euo pipefail
             ppu-smi
@@ -1223,7 +1222,7 @@ jobs:
           INPUT_JOB_STATUS: failed
           INPUT_WORKFLOW_STATUS: failure
           SOURCE_STAGE_DIR: ${{ env.SOURCE_STAGE_DIR }}
-          INPUT_LOG_DIR: ${{ env.SNAPSHOT_LOG_DIR }}
+          INPUT_LOG_DIR: ${{ runner.temp }}/cluster-run-snapshot-logs
           SNAPSHOT_TIMEOUT: "12"
         run: |
           set -euo pipefail
@@ -1239,7 +1238,7 @@ jobs:
           JOB_NAME: ${{ steps.submit.outputs.job_name }}
           CLUSTER_RUN_INVOCATION_ID: ${{ steps.submit.outputs.invocation_id }}
           CLEANUP_SECONDS: ${{ steps.cleanup.outputs.cleanup_seconds }}
-          LOG_DIR: ${{ env.SNAPSHOT_LOG_DIR }}
+          LOG_DIR: ${{ runner.temp }}/cluster-run-snapshot-logs
         run: |
           set -euo pipefail
           trap 'rc=$?; echo "assert: FAILED rc=$rc line=$LINENO"; ls -la "${job_dir:-}" 2>/dev/null || true; exit $rc' ERR

@@ -1299,10 +1299,8 @@ MASTER_ADDR="${JOB_NAME}-worker-0.${JOB_NAME}.${NAMESPACE}.svc.cluster.local"
 if [ -n "${INPUT_LOG_DIR:-}" ]; then
   bash "$_guard_script_dir/report-job.sh" --snapshot-clear 2>/dev/null || true
 fi
-# Mark submission before the first create attempt so a mid-loop failure
-# still snapshots the workers that were already created.
-WORKERS_SUBMITTED=true
-set_output "workers_submitted" "true"
+# Mark submission only once a Pod exists, so a failed manifest or a rejected
+# first create takes cleanup's no-workers clearing path instead of querying.
 POD_ANNOTATIONS_YAML=""
 if [ -n "${CLUSTER_RUN_INVOCATION_ID:-}" ]; then
   POD_ANNOTATIONS_YAML=$'\n'"  annotations:"$'\n'"    cluster-run.t-head.cn/invocation-id: \"${CLUSTER_RUN_INVOCATION_ID}\""
@@ -1429,6 +1427,10 @@ POD_EOF
 
   log_info "Creating Pod: ${JOB_NAME}-worker-${i}"
   kube_request create -f "$POD_MANIFEST"
+  if [ "$WORKERS_SUBMITTED" != true ]; then
+    WORKERS_SUBMITTED=true
+    set_output "workers_submitted" "true"
+  fi
 done
 
 log_info "All ${NNODES} worker Pods submitted"

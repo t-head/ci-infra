@@ -15,7 +15,7 @@ pod_snapshot_jq() {
 
   snapshot_clear() {
     local file
-    for file in "$stamp_file" "$events_file" "$status_file" pod-status-worker-*.json; do
+    for file in "$stamp_file" "$events_file" "$status_file" pod-status-worker-*.json .pod-snapfile-*; do
       if [ -L "$file" ] || [ -f "$file" ]; then
         rm -f -- "$file" || return 1
       fi
@@ -48,18 +48,18 @@ pod_snapshot_jq() {
   }
 
   snapshot_write() {
-    local file=$1 data=$2 stage_dir
+    local file=$1 data=$2 stage
     local -a move=(-f)
     case "$OSTYPE" in linux*) move+=(-T) ;; darwin*) move+=(-h) ;; esac
-    # Write inside a fresh 0700 staging directory under umask 077 so the
-    # payload path cannot be replaced in a shared task directory before write.
-    stage_dir=$(mktemp -d .pod-snapdir-XXXXXXXX) || return 1
-    if printf '%s' "$data" > "$stage_dir/payload" &&
-       [ ! -L "$file" ] && [ ! -d "$file" ] && mv "${move[@]}" -- "$stage_dir/payload" "$file"; then
-      rmdir -- "$stage_dir" 2>/dev/null || rm -rf -- "$stage_dir" 2>/dev/null || true
+    # mktemp creates the payload exclusively under umask 077, so a pre-planted
+    # target cannot be followed. A single-component source path leaves no
+    # staging directory entry that a shared-directory writer could swap.
+    stage=$(mktemp .pod-snapfile-XXXXXXXX) || return 1
+    if [ ! -L "$stage" ] && [ -f "$stage" ] && printf '%s' "$data" > "$stage" &&
+       [ ! -L "$file" ] && [ ! -d "$file" ] && mv "${move[@]}" -- "$stage" "$file"; then
       return 0
     fi
-    rm -rf -- "$stage_dir"
+    rm -f -- "$stage"
     return 1
   }
 
@@ -110,14 +110,15 @@ pod_snapshot_jq() {
   elif [ "$mode" = capture ]; then
     if snapshot_current; then return 0; fi
     pods=$(snapshot_items pods -l "ppu-job=$job") || return 0
-    if [ -n "$invocation_id" ]; then
-      pods=$(jq -ce --arg inv "$invocation_id" '
-        [.[] | select(((.metadata.annotations["cluster-run.t-head.cn/invocation-id"] // "") == "")
-          or (.metadata.annotations["cluster-run.t-head.cn/invocation-id"] == $inv))]' <<< "$pods") || return 0
-    fi
     if snapshot_current; then return 0; fi
   else
     pods=$(jq -ce '.items | arrays')
+  fi
+  # Only this invocation's Pods may produce a snapshot or a stamp; a leftover
+  # Pod carrying the same job label must not pass as current evidence.
+  if [ -n "$invocation_id" ]; then
+    pods=$(jq -ce --arg inv "$invocation_id" '
+      [.[] | select((.metadata.annotations["cluster-run.t-head.cn/invocation-id"] // "") == $inv)]' <<< "$pods") || return 0
   fi
 
   snapshot_clear
@@ -139,8 +140,10 @@ pod_snapshot_jq() {
     snapshot_write "pod-status-worker-$index.json" "$pod"$'\n'
     if [ "$index" = 0 ]; then worker_zero=$pod; fi
   done <<< "$workers"
-  if [ -n "$stamp" ] && [ -n "$workers" ]; then snapshot_write "$stamp_file" "$stamp"; fi
   if [ -n "$worker_zero" ]; then snapshot_write "$status_file" "$worker_zero"$'\n'; fi
+  # The stamp marks the snapshot as complete, so it must land last: a timeout
+  # between the two writes has to leave cleanup retrying, not skipping.
+  if [ -n "$stamp" ] && [ -n "$workers" ]; then snapshot_write "$stamp_file" "$stamp"; fi
 
   if [ "$mode" = capture ] && events=$(snapshot_items events); then
     events=$(jq -cs --arg job "$job" '
@@ -154,13 +157,10 @@ pod_snapshot_jq() {
         | ($uids[$name] // "") as $uid
         | ($ref.uid // "") as $ev_uid
         | select(
-            $ev_uid == ""
-            or (
-              if ($is_worker or ($ref.kind == "Pod") or ($uids | has($name)))
-              then ($uid != "" and $ev_uid == $uid)
-              else true
-              end
-            )
+            if ($is_worker or ($ref.kind == "Pod") or ($uids | has($name)))
+            then ($uid != "" and $ev_uid == $uid)
+            else true
+            end
           )]
       | sort_by([.lastTimestamp, .eventTime, .metadata.creationTimestamp]
         | map(select(type == "string" and length > 0)) | first // "") | .[-20:]' <<< "$pods"$'\n'"$events")
