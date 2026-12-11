@@ -103,7 +103,16 @@ def fake_command(tool, args):
             print(fixture.get("pods", ""), end="")
             return fixture.get("query_status", 0)
         if args[:2] == ["get", "events"] and "events" in fixture:
-            print(json.dumps({"items": fixture["events"]}))
+            items = fixture["events"]
+            if "--field-selector" in args:
+                selector = args[args.index("--field-selector") + 1]
+                fields = dict(part.split("=", 1) for part in selector.split(",") if "=" in part)
+                name = fields.get("involvedObject.name")
+                uid = fields.get("involvedObject.uid")
+                items = [event for event in items
+                         if (name is None or event.get("involvedObject", {}).get("name") == name)
+                         and (uid is None or event.get("involvedObject", {}).get("uid") == uid)]
+            print(json.dumps({"items": items}))
             return 0
         if args[:2] == ["get", "nodes"]:
             print(json.dumps({"items": fixture.get("nodes", [])}))
@@ -1249,6 +1258,17 @@ class StagingTests(unittest.TestCase):
             self.assertLessEqual(seconds, min(5, float(extra_env.get("SNAPSHOT_TIMEOUT", 12))))
         return kubectl[:delete]
 
+    def snapshot_requests(self, pods=(), job="fixture-job", namespace="fixture"):
+        requests = [["get", "pods", "-n", namespace, "-l", "ppu-job=" + job, "-o", "json"]]
+        targets = [(job, ""), (job + "-ssh", "")]
+        targets += [(pod["metadata"]["name"], pod["metadata"].get("uid", "")) for pod in pods]
+        for name, uid in targets:
+            selector = "involvedObject.name=" + name
+            if uid:
+                selector += ",involvedObject.uid=" + uid
+            requests.append(["get", "events", "-n", namespace, "--field-selector", selector, "-o", "json"])
+        return requests
+
     def test_cleanup_snapshot_timeout_preserves_deletion_budget(self):
         # Advance the cleanup clock by more than its deletion budget when the
         # snapshot starts; it must start timing deletion after capture returns.
@@ -1332,10 +1352,7 @@ class StagingTests(unittest.TestCase):
         self.fixture(pods_json=[worker, non_worker], events=[observed_event, unrelated_event, *reversed(events)])
 
         requests = self.cleanup_requests_before_delete(INPUT_LOG_DIR=str(log_dir) + "///", **extra_env)
-        self.assertEqual(requests, [
-            ["get", "pods", "-n", "fixture", "-l", "ppu-job=fixture-job", "-o", "json"],
-            ["get", "events", "-n", "fixture", "-o", "json"],
-        ])
+        self.assertEqual(requests, self.snapshot_requests([worker, non_worker]))
         for name, expected in (("pod-status-worker-0.json", worker), ("pod-status.json", worker),
                                ("pod-events.json", [*events[2:], observed_event])):
             path = snap_dir / name
@@ -1371,7 +1388,7 @@ class StagingTests(unittest.TestCase):
         self.assertFalse((snap_dir / ".pod-snapshot-stamp").exists())
         (snap_dir / "pod-status.json").rmdir()
         requests = self.cleanup_requests_before_delete(**env)
-        self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+        self.assertEqual([args[:2] for args in requests], [args[:2] for args in self.snapshot_requests([worker])])
         self.assertEqual((snap_dir / ".pod-snapshot-stamp").read_text(), "1234:1:inv-1")
         self.assertEqual(self.cleanup_requests_before_delete(**env), [])
 
@@ -1435,7 +1452,7 @@ class StagingTests(unittest.TestCase):
             with self.subTest(matches=bool(matches)):
                 self.fixture(pods_json=[], events=[*matches, *unrelated])
                 requests = self.cleanup_requests_before_delete(INPUT_LOG_DIR=str(log_path))
-                self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+                self.assertEqual([args[:2] for args in requests], [args[:2] for args in self.snapshot_requests([])])
                 events = snap_dir / "pod-events.json"
                 self.assertEqual(json.loads(events.read_text()), matches)
                 self.assertEqual(events.stat().st_mode & 0o777, 0o600)
@@ -1478,7 +1495,7 @@ class StagingTests(unittest.TestCase):
                     stamp.unlink()
                 requests = self.cleanup_requests_before_delete(INPUT_LOG_DIR=str(log_dir),
                                                                GITHUB_RUN_ID=run_id, GITHUB_RUN_ATTEMPT=attempt)
-                self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+                self.assertEqual([args[:2] for args in requests], [args[:2] for args in self.snapshot_requests([fresh])])
                 self.assertEqual(json.loads(snapshot.read_text()), fresh)
                 self.assertEqual(stamp.read_text(), f"{run_id}:{attempt}")
 
@@ -1521,12 +1538,12 @@ class StagingTests(unittest.TestCase):
                              events=[stale_event, fresh_event, no_uid, job_event, unrelated])
                 cleanup_env = dict(PATH=path, INPUT_LOG_DIR=str(log_dir), CLUSTER_RUN_INVOCATION_ID="second")
                 requests = self.cleanup_requests_before_delete(**cleanup_env)
-                self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+                self.assertEqual([args[:2] for args in requests], [args[:2] for args in self.snapshot_requests([fresh])])
                 self.assertEqual(json.loads(snapshot.read_text()), fresh)
                 self.assertEqual(json.loads(worker_file.read_text()), fresh)
                 # no_uid cannot be tied to the observed Pod; legacy carries no invocation annotation.
                 self.assertEqual(json.loads((snap_dir / "pod-events.json").read_text()),
-                                 [fresh_event, job_event])
+                                 [job_event, fresh_event])
                 self.assertFalse((snap_dir / "pod-status-worker-1.json").exists())
                 self.assertEqual(stamp.read_text(), "1234:1:second")
                 self.assertEqual(self.cleanup_requests_before_delete(**cleanup_env), [])
@@ -1549,7 +1566,7 @@ class StagingTests(unittest.TestCase):
                 requests = self.cleanup_requests_before_delete(
                     PATH=path, INPUT_LOG_DIR=str(log_dir), CLUSTER_RUN_INVOCATION_ID="empty-case"
                 )
-                self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+                self.assertEqual([args[:2] for args in requests], [args[:2] for args in self.snapshot_requests([])])
                 self.assertEqual(json.loads((log_dir / "fixture-job" / "pod-events.json").read_text()), [group_ev])
 
             # 2. Partial workers=[w0] rejects unobserved stale_w1(old-1) and keeps fresh_w0(new-0).
@@ -1559,7 +1576,7 @@ class StagingTests(unittest.TestCase):
                 requests = self.cleanup_requests_before_delete(
                     PATH=path, INPUT_LOG_DIR=str(log_dir), CLUSTER_RUN_INVOCATION_ID="partial-case"
                 )
-                self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+                self.assertEqual([args[:2] for args in requests], [args[:2] for args in self.snapshot_requests([w0])])
                 self.assertEqual(json.loads((log_dir / "fixture-job" / "pod-events.json").read_text()), [fresh_w0])
 
             # 3. CLUSTER_RUN_SUBMIT_OUTCOME=skipped clears stale snapshots and issues zero snapshot kubectl queries.
@@ -1640,7 +1657,7 @@ class StagingTests(unittest.TestCase):
                     PATH=path, INPUT_LOG_DIR=str(log_dir), CLUSTER_RUN_INVOCATION_ID="cur-inv",
                     CLUSTER_RUN_WORKERS_SUBMITTED="true",
                 )
-                self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+                self.assertEqual([args[:2] for args in requests], [args[:2] for args in self.snapshot_requests([cur_pod])])
                 snap_dir = log_dir / "fixture-job"
                 self.assertEqual(json.loads((snap_dir / "pod-status.json").read_text()), cur_pod)
                 self.assertEqual(json.loads((snap_dir / "pod-events.json").read_text()), [cur_ev])
@@ -1801,7 +1818,7 @@ class StagingTests(unittest.TestCase):
         snapshot.symlink_to(outside)
         with self.subTest(symlink="snapshot file"):
             self.assertEqual([args[:2] for args in self.cleanup_requests_before_delete(INPUT_LOG_DIR=str(log_dir))],
-                             [["get", "pods"], ["get", "events"]])
+                             [args[:2] for args in self.snapshot_requests([worker])])
             self.assertFalse(snapshot.is_symlink())
             self.assertEqual(json.loads(snapshot.read_text()), worker)
             self.assertEqual(outside.read_text(), '{"untouched":true}')
@@ -1822,7 +1839,7 @@ class StagingTests(unittest.TestCase):
         worker = {"metadata": {"name": "fixture-job-worker-0"}}
         self.fixture(pods_json=[worker], events=[], swap_snapshot_dir=True)
         requests = self.cleanup_requests_before_delete(INPUT_LOG_DIR=str(log_dir), **extra_env)
-        self.assertEqual([args[:2] for args in requests], [["get", "pods"], ["get", "events"]])
+        self.assertEqual([args[:2] for args in requests], [args[:2] for args in self.snapshot_requests([worker])])
         self.assertEqual(list(outside.iterdir()), [status])
         self.assertEqual(status.read_text(), "outside")
         self.assertEqual(json.loads((root / "pinned-log-dir" / "pod-status.json").read_text()), worker)

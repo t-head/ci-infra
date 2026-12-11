@@ -72,6 +72,27 @@ pod_snapshot_jq() {
       kubectl get "$resource" -n "$namespace" "$@" -o json | jq -ce '.items | arrays'
   }
 
+  # A namespace-wide events dump does not fit the capture budget on a busy
+  # namespace (tens of MB, tens of seconds), so query each involved object
+  # instead: Pods by name and UID, job-level objects by name only.
+  snapshot_events() {
+    local pods=$1 merged='[]' fetched=false name uid out selector
+    while IFS=$'\t' read -r name uid; do
+      [ -n "$name" ] || continue
+      selector="involvedObject.name=$name"
+      [ -z "$uid" ] || selector="$selector,involvedObject.uid=$uid"
+      out=$(snapshot_items events --field-selector "$selector") || continue
+      fetched=true
+      merged=$(jq -cn --argjson acc "$merged" --argjson new "$out" '$acc + $new') || return 1
+    done < <(
+      printf '%s\t\n' "$job"
+      printf '%s\t\n' "$job-ssh"
+      jq -r '.[] | [(.metadata.name // ""), (.metadata.uid // "")] | @tsv' <<< "$pods"
+    )
+    [ "$fetched" = true ] || return 1
+    printf '%s' "$merged"
+  }
+
   if [ "$mode" != clear ] && ! command -v jq >/dev/null 2>&1; then
     return 0
   fi
@@ -145,7 +166,7 @@ pod_snapshot_jq() {
   # between the two writes has to leave cleanup retrying, not skipping.
   if [ -n "$stamp" ] && [ -n "$workers" ]; then snapshot_write "$stamp_file" "$stamp"; fi
 
-  if [ "$mode" = capture ] && events=$(snapshot_items events); then
+  if [ "$mode" = capture ] && events=$(snapshot_events "$pods"); then
     events=$(jq -cs --arg job "$job" '
       (reduce (.[0][] | select(.metadata.name | type == "string")) as $pod
         ({}; .[$pod.metadata.name] = ($pod.metadata.uid // ""))) as $uids
