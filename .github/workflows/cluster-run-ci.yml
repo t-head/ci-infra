@@ -427,7 +427,10 @@ jobs:
     name: Verify SSH installation on ${{ matrix.os }}
     needs: checks
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The Aliyun RPM path downloads ~43MB of repository metadata plus packages on
+    # GitHub-hosted runners; at the observed ~62kB/s that alone takes ~12 minutes,
+    # so a 15-minute online budget fails before the offline re-run can start.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -458,7 +461,7 @@ jobs:
           mkdir -p "$cache"
           docker pull "$RPM_IMAGE"
           image="$(docker image inspect --format '{{.Id}}' "$RPM_IMAGE")"
-          deadline="$(( $(date +%s) + 900 ))"
+          deadline="$(( $(date +%s) + 1800 ))"
           smoke='set -euo pipefail
           /bin/bash /action/install-ssh.sh
           mkdir -p /run/sshd /run/cluster
