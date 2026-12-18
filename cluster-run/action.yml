@@ -160,6 +160,16 @@ inputs:
       callers should source this path from a secret or mask it so step headers do not print the value.
     required: false
     default: ''
+  archive_logs_subpath:
+    description: >-
+      Optional relative subpath (e.g. 'sglang/logs/sglang') under the runner-configured
+      PPU_CI_PRIVATE_RESULTS_ROOT environment variable where private cluster-run log and
+      pod-snapshot files collected in log_dir are copied at the end of the job into
+      <PPU_CI_PRIVATE_RESULTS_ROOT>/<archive_logs_subpath>/<run_id>-<run_attempt>/<job_folder>/.
+      Requires log_dir to be set; empty (default) disables archival with no behavior change.
+      Best-effort: missing root or archival errors emit a path-free warning without changing the job result.
+    required: false
+    default: ''
 
 outputs:
   job_name:
@@ -379,6 +389,18 @@ runs:
         GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         INPUT_LOG_DIR: ${{ inputs.log_dir }}
       run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" dmesg dmesg.log -- bash "$GITHUB_ACTION_PATH/scripts/print-dmesg.sh"
+
+    - name: Archive private logs
+      if: always() && inputs.log_dir != '' && inputs.archive_logs_subpath != ''
+      shell: bash
+      env:
+        INPUT_LOG_DIR: ${{ inputs.log_dir }}
+        INPUT_ARCHIVE_LOGS_SUBPATH: ${{ inputs.archive_logs_subpath }}
+        JOB_NAME: ${{ steps.naming.outputs.job_name }}
+        GITHUB_JOB_NAME: ${{ github.job }}
+        GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/archive-logs.sh"
 
     - name: Report job failure
       if: always() && steps.monitor.outputs.job_status != 'succeeded'

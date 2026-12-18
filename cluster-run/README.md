@@ -128,6 +128,7 @@ that name. Existing destinations are kept as-is, while missing paths are warning
 | `job_suffix` | no | | Readable segment of resource names; a unique hash is always appended |
 | `dmesg_policy` | no | `never` | No logs with `never`; either `on_failure` or `always` enables collection, printing and NAS storage |
 | `log_dir` | no | | Runner-local absolute directory outside `GITHUB_WORKSPACE`; when set, detailed step logs go to private files instead of the workflow console |
+| `archive_logs_subpath` | no | | Optional relative subpath under the runner's `PPU_CI_PRIVATE_RESULTS_ROOT` where private `log_dir` files are archived at job end (requires `log_dir`, best-effort) |
 
 Changing `cleanup_policy` cannot keep pods or other job resources, which are removed
 for all terminal states. The current implementation treats `on_failure` exactly like
@@ -208,6 +209,14 @@ with `0700` permissions and each log file with `0600`, while the caller's origin
   outer `JOB_NAME` cannot escape the log directory. If private logging becomes
   unavailable, the `cleanup` phase still runs (with a console warning) so cluster
   resources are always removed; other phases fail closed.
+
+- When `archive_logs_subpath` is also set (for example `sglang/logs/sglang`) and the
+  runner exports `PPU_CI_PRIVATE_RESULTS_ROOT`, a final `always()` step copies this
+  invocation's private `.log` and pod-snapshot `.json` files (including the setup log) into
+  `${PPU_CI_PRIVATE_RESULTS_ROOT}/${archive_logs_subpath}/${run_id}-${run_attempt}/${job_folder}/`
+  with `0700` per-run/per-job directories and `0600` files. Leaving `archive_logs_subpath`
+  empty disables archival completely; archival is best-effort and emits only a path-free
+  warning on error without altering the job outcome.
 
 Because GitHub Actions prints non-secret action inputs in step headers, public-repository
 callers should source `log_dir` from a secret or emit `::add-mask::` before invoking the
