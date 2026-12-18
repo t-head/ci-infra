@@ -1106,8 +1106,8 @@ jobs:
               exit 1
             fi
             grep -q 'Read-only file system' /tmp/ro-probe-err
-            test -d /mnt/wl_nas/devops/github
-            if touch /mnt/wl_nas/devops/github/.ci-policy-probe 2>/tmp/ro-probe-err; then
+            test -d /mnt/wl_nas/devops/ppu-dashboard
+            if touch /mnt/wl_nas/devops/ppu-dashboard/.ci-policy-probe 2>/tmp/ro-probe-err; then
               echo "undeclared shared directory unexpectedly writable"
               exit 1
             fi
