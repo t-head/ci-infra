@@ -163,11 +163,13 @@ inputs:
   archive_logs_subpath:
     description: >-
       Optional relative subpath (e.g. 'sglang/logs/sglang') under the runner-configured
-      PPU_CI_PRIVATE_RESULTS_ROOT environment variable where private cluster-run log and
-      pod-snapshot files collected in log_dir are copied at the end of the job into
+      PPU_CI_PRIVATE_RESULTS_ROOT environment variable where this invocation's private
+      cluster-run log slices and invocation-stamped pod-snapshot files collected in log_dir
+      are copied at the end of the job into an exclusive directory under
       <PPU_CI_PRIVATE_RESULTS_ROOT>/<archive_logs_subpath>/<run_id>-<run_attempt>/<job_folder>/.
-      Requires log_dir to be set; empty (default) disables archival with no behavior change.
-      Best-effort: missing root or archival errors emit a path-free warning without changing the job result.
+      Requires log_dir to be set; empty (default) or unset PPU_CI_PRIVATE_RESULTS_ROOT skips
+      archival silently with no behavior change. Best-effort: invalid paths or I/O errors emit
+      a path-free warning without changing the job result.
     required: false
     default: ''
 
@@ -204,10 +206,18 @@ runs:
   using: 'composite'
   steps:
     - name: Setup kubectl
+      id: setup
       shell: bash
       env:
         INPUT_LOG_DIR: ${{ inputs.log_dir }}
-      run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" setup setup-${{ github.run_id }}-${{ github.run_attempt }}.log -- bash "$GITHUB_ACTION_PATH/scripts/setup-kubectl.sh"
+        INPUT_ARCHIVE_LOGS_SUBPATH: ${{ inputs.archive_logs_subpath }}
+      run: |
+        _archive_id=""
+        if [ -n "${INPUT_LOG_DIR:-}" ] && [ -n "${INPUT_ARCHIVE_LOGS_SUBPATH:-}" ] && [ -n "${PPU_CI_PRIVATE_RESULTS_ROOT:-}" ]; then
+          _archive_id="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || printf '%s-%s-%s' "$(date +%s)" "$$" "${RANDOM:-0}")"
+          [ -z "${GITHUB_OUTPUT:-}" ] || echo "archive_id=${_archive_id}" >> "$GITHUB_OUTPUT"
+        fi
+        CLUSTER_RUN_ARCHIVE_ID="${_archive_id}" bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" setup setup-${{ github.run_id }}-${{ github.run_attempt }}.log -- bash "$GITHUB_ACTION_PATH/scripts/setup-kubectl.sh"
 
     - name: Validate inputs and check PodGroup CRD
       shell: bash
@@ -283,6 +293,7 @@ runs:
         ARTIFACT_PATHS: ${{ inputs.artifact_paths }}
         JOB_NAME: ${{ steps.naming.outputs.job_name }}
         INPUT_LOG_DIR: ${{ inputs.log_dir }}
+        CLUSTER_RUN_ARCHIVE_ID: ${{ steps.setup.outputs.archive_id }}
       run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" stage stage.log -- bash "$GITHUB_ACTION_PATH/scripts/stage-source.sh"
 
     - name: Wait for ${{ (contains(format(',{0},', inputs.node_selector), ',board-type=OAM-810E,') || contains(format(',{0},', inputs.node_selector), ',board-type=ZW-810E,')) && '810E' || contains(format(',{0},', inputs.node_selector), ',board-type=ZW-M890P,') && '890P' || 'PPU' }} pods to be scheduled
@@ -320,6 +331,7 @@ runs:
         CLUSTER_RUN_INVOCATION_ID: ${{ steps.naming.outputs.invocation_id }}
         INPUT_DMESG_POLICY: ${{ inputs.dmesg_policy }}
         INPUT_LOG_DIR: ${{ inputs.log_dir }}
+        CLUSTER_RUN_ARCHIVE_ID: ${{ steps.setup.outputs.archive_id }}
         USER_ENV_JSON: ${{ toJSON(env) }}
       run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" submit submit.log -- bash "$GITHUB_ACTION_PATH/scripts/submit.sh"
 
@@ -339,6 +351,7 @@ runs:
         INPUT_NNODES: ${{ inputs.nnodes }}
         INPUT_NPROC_PER_NODE: ${{ inputs.nproc_per_node }}
         INPUT_LOG_DIR: ${{ inputs.log_dir }}
+        CLUSTER_RUN_ARCHIVE_ID: ${{ steps.setup.outputs.archive_id }}
       run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" monitor monitor.log -- bash "$GITHUB_ACTION_PATH/scripts/monitor.sh"
 
     - name: Cleanup resources
@@ -359,6 +372,7 @@ runs:
         INPUT_WORKFLOW_STATUS: ${{ job.status }}
         SOURCE_STAGE_DIR: ${{ env.SOURCE_STAGE_DIR }}
         INPUT_LOG_DIR: ${{ inputs.log_dir }}
+        CLUSTER_RUN_ARCHIVE_ID: ${{ steps.setup.outputs.archive_id }}
       run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" cleanup cleanup.log -- bash "$GITHUB_ACTION_PATH/scripts/cleanup.sh"
 
     - name: Print PPU usage summary
@@ -378,6 +392,7 @@ runs:
         EXECUTION_PPU_CARD_HOURS: ${{ steps.monitor.outputs.execution_ppu_card_hours || steps.submit.outputs.execution_ppu_card_hours }}
         TASK_PODS: ${{ steps.monitor.outputs.task_pods || steps.submit.outputs.task_pods }}
         INPUT_LOG_DIR: ${{ inputs.log_dir }}
+        CLUSTER_RUN_ARCHIVE_ID: ${{ steps.setup.outputs.archive_id }}
       run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" summary summary.log -- bash "$GITHUB_ACTION_PATH/scripts/print-summary.sh"
 
     - name: Print dmesg logs
@@ -388,6 +403,7 @@ runs:
         GITHUB_RUN_ID: ${{ github.run_id }}
         GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         INPUT_LOG_DIR: ${{ inputs.log_dir }}
+        CLUSTER_RUN_ARCHIVE_ID: ${{ steps.setup.outputs.archive_id }}
       run: bash "$GITHUB_ACTION_PATH/scripts/with-log-dir.sh" dmesg dmesg.log -- bash "$GITHUB_ACTION_PATH/scripts/print-dmesg.sh"
 
     - name: Archive private logs
@@ -397,6 +413,8 @@ runs:
         INPUT_LOG_DIR: ${{ inputs.log_dir }}
         INPUT_ARCHIVE_LOGS_SUBPATH: ${{ inputs.archive_logs_subpath }}
         JOB_NAME: ${{ steps.naming.outputs.job_name }}
+        CLUSTER_RUN_INVOCATION_ID: ${{ steps.naming.outputs.invocation_id }}
+        CLUSTER_RUN_ARCHIVE_ID: ${{ steps.setup.outputs.archive_id }}
         GITHUB_JOB_NAME: ${{ github.job }}
         GITHUB_RUN_ID: ${{ github.run_id }}
         GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}

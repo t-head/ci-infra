@@ -211,12 +211,14 @@ with `0700` permissions and each log file with `0600`, while the caller's origin
   resources are always removed; other phases fail closed.
 
 - When `archive_logs_subpath` is also set (for example `sglang/logs/sglang`) and the
-  runner exports `PPU_CI_PRIVATE_RESULTS_ROOT`, a final `always()` step copies this
-  invocation's private `.log` and pod-snapshot `.json` files (including the setup log) into
+  runner exports `PPU_CI_PRIVATE_RESULTS_ROOT`, `with-log-dir.sh` records exact per-invocation
+  log byte ranges in a private manifest under `${log_dir}/.archive-manifests/`, and a final
+  `always()` step copies only this invocation's log slices and invocation-stamped pod-snapshot
+  JSON files into an exclusive `0700` directory under
   `${PPU_CI_PRIVATE_RESULTS_ROOT}/${archive_logs_subpath}/${run_id}-${run_attempt}/${job_folder}/`
-  with `0700` per-run/per-job directories and `0600` files. Leaving `archive_logs_subpath`
-  empty disables archival completely; archival is best-effort and emits only a path-free
-  warning on error without altering the job outcome.
+  with `0600` files. Leaving `archive_logs_subpath` empty or `PPU_CI_PRIVATE_RESULTS_ROOT`
+  unset skips archival silently with no behavior change; invalid paths or I/O errors emit
+  only a path-free warning without altering the job outcome.
 
 Because GitHub Actions prints non-secret action inputs in step headers, public-repository
 callers should source `log_dir` from a secret or emit `::add-mask::` before invoking the

@@ -27,6 +27,29 @@ fi
 
 _orig_umask="$(umask)"
 job_dir=""
+_archive_manifest=""
+_archive_phase_rel=""
+_archive_log_path=""
+_archive_start_bytes=""
+
+_file_size_bytes() {
+  if stat -c '%s' "$1" >/dev/null 2>&1; then
+    stat -c '%s' "$1"
+  else
+    stat -f '%z' "$1"
+  fi
+}
+
+_record_archive_manifest() {
+  local kind="$1" end_bytes="${2:-}"
+  [ -n "${_archive_manifest:-}" ] || return 0
+  [ ! -L "$_archive_manifest" ] && [ -f "$_archive_manifest" ] && [ -O "$_archive_manifest" ] || return 0
+  if [ "$kind" = START ]; then
+    printf 'START\t%s\t%s\t%s\t%s\n' "$phase" "$_archive_phase_rel" "$logfile" "$_archive_start_bytes" >> "$_archive_manifest" 2>/dev/null || true
+  else
+    printf 'END\t%s\t%s\t%s\t%s\t%s\n' "$phase" "$_archive_phase_rel" "$logfile" "$_archive_start_bytes" "$end_bytes" >> "$_archive_manifest" 2>/dev/null || true
+  fi
+}
 
 # Validate the caller-provided directory and open the private log on fd 4.
 # Returns 1 (with a path-free ::error::) instead of exiting so the cleanup
@@ -81,12 +104,14 @@ setup_log() {
   # nonempty names are rejected so the per-job directory cannot escape log_dir.
   _job_name="${JOB_NAME:-}"
   if [ "$phase" = setup ] || [ -z "$_job_name" ]; then
+    _archive_phase_rel="_setup"
     job_dir="${dir}/_setup"
   else
     case "$_job_name" in
       .|..) echo "::error::Invalid JOB_NAME for private logging"; return 1 ;;
       *[!A-Za-z0-9._-]*) echo "::error::Invalid JOB_NAME for private logging"; return 1 ;;
     esac
+    _archive_phase_rel="${_job_name}"
     job_dir="${dir}/${_job_name}"
   fi
   umask 077
@@ -117,6 +142,26 @@ setup_log() {
     umask "$_orig_umask"
     echo "::error::Unable to secure log file permissions"
     return 1
+  fi
+  # When archival is enabled for this invocation, record exact byte slices in a
+  # private per-invocation manifest under <log_dir>/.archive-manifests/ so
+  # repeated invocations sharing log_dir/job_name never mix historical bytes.
+  local _arch_id="${CLUSTER_RUN_ARCHIVE_ID:-}"
+  if [ -n "$_arch_id" ] && [ "$_arch_id" != "." ] && [ "$_arch_id" != ".." ] && [[ "$_arch_id" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    local _m_dir="${dir}/.archive-manifests" _m_file _sz
+    _m_file="${_m_dir}/${_arch_id}.tsv"
+    if [ ! -L "$_m_dir" ] && mkdir -p -- "$_m_dir" 2>/dev/null &&
+       [ ! -L "$_m_dir" ] && [ -d "$_m_dir" ] && [ -O "$_m_dir" ] &&
+       chmod 0700 "$_m_dir" 2>/dev/null &&
+       [ ! -L "$_m_file" ] && { [ ! -e "$_m_file" ] || [ -f "$_m_file" ]; }; then
+      _sz="$(_file_size_bytes "$log_path" 2>/dev/null || true)"
+      if [[ "$_sz" =~ ^[0-9]+$ ]] && : >> "$_m_file" 2>/dev/null && chmod 0600 "$_m_file" 2>/dev/null && [ -O "$_m_file" ]; then
+        _archive_manifest="$_m_file"
+        _archive_log_path="$log_path"
+        _archive_start_bytes="$_sz"
+        _record_archive_manifest START
+      fi
+    fi
   fi
   # Restore the caller umask so NAS artifacts and dashboard records keep their
   # standard permissions; only the log file itself stays private.
@@ -209,6 +254,12 @@ set +e
 rc=$?
 set -e
 exec 4>&-
+if [ -n "${_archive_manifest:-}" ] && [ -n "${_archive_log_path:-}" ]; then
+  _end_sz="$(_file_size_bytes "$_archive_log_path" 2>/dev/null || true)"
+  if [[ "$_end_sz" =~ ^[0-9]+$ ]]; then
+    _record_archive_manifest END "$_end_sz"
+  fi
+fi
 if [ -n "$keepalive_pid" ]; then
   kill "$keepalive_pid" 2>/dev/null || true
   wait "$keepalive_pid" 2>/dev/null || true

@@ -157,7 +157,8 @@ class StagingTests(unittest.TestCase):
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("INPUT_", "GITHUB_", "JOB_", "GIT_"))
                     and key not in ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "TAR_OPTIONS", "SNAPSHOT_TIMEOUT",
-                                    "CLUSTER_RUN_INVOCATION_ID", "PPU_CI_PRIVATE_RESULTS_ROOT")}
+                                    "CLUSTER_RUN_INVOCATION_ID", "CLUSTER_RUN_ARCHIVE_ID",
+                                    "PPU_CI_PRIVATE_RESULTS_ROOT")}
         self.env.update(
             HOME=str(self.home), PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
             STAGING_FIXTURE=str(self.root), STAGING_REAL_TAR=str(self.tar),
@@ -1998,7 +1999,20 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(arch_input["default"], "")
         self.assertIs(arch_input.get("required", False), False)
         steps = self.action["runs"]["steps"]
+        by_name = {step["name"]: step for step in steps if "name" in step}
         names = [step["name"] for step in steps]
+        setup_step = by_name["Setup kubectl"]
+        self.assertEqual(setup_step.get("id"), "setup")
+        self.assertEqual(setup_step["env"]["INPUT_ARCHIVE_LOGS_SUBPATH"], "${{ inputs.archive_logs_subpath }}")
+        self.assertIn("archive_id=", setup_step["run"])
+        self.assertIn("CLUSTER_RUN_ARCHIVE_ID=", setup_step["run"])
+        for step_name in ("Stage source to NAS", "Stream workload logs and wait for completion",
+                          "Cleanup resources", "Print PPU usage summary", "Print dmesg logs"):
+            self.assertEqual(by_name[step_name]["env"]["CLUSTER_RUN_ARCHIVE_ID"],
+                             "${{ steps.setup.outputs.archive_id }}")
+        submit_step = next(step for step in steps if step.get("id") == "submit")
+        self.assertEqual(submit_step["env"]["CLUSTER_RUN_ARCHIVE_ID"],
+                         "${{ steps.setup.outputs.archive_id }}")
         self.assertIn("Archive private logs", names)
         arch_idx = names.index("Archive private logs")
         self.assertGreater(arch_idx, names.index("Print dmesg logs"))
@@ -2009,6 +2023,8 @@ class StagingTests(unittest.TestCase):
             "INPUT_LOG_DIR": "${{ inputs.log_dir }}",
             "INPUT_ARCHIVE_LOGS_SUBPATH": "${{ inputs.archive_logs_subpath }}",
             "JOB_NAME": "${{ steps.naming.outputs.job_name }}",
+            "CLUSTER_RUN_INVOCATION_ID": "${{ steps.naming.outputs.invocation_id }}",
+            "CLUSTER_RUN_ARCHIVE_ID": "${{ steps.setup.outputs.archive_id }}",
             "GITHUB_JOB_NAME": "${{ github.job }}",
             "GITHUB_RUN_ID": "${{ github.run_id }}",
             "GITHUB_RUN_ATTEMPT": "${{ github.run_attempt }}",
@@ -2021,16 +2037,25 @@ class StagingTests(unittest.TestCase):
         runner_temp = resolved_root / "runner-temp"
         runner_temp.mkdir(exist_ok=True)
         env = dict(self.env, RUNNER_TEMP=str(runner_temp), GITHUB_WORKSPACE=str(self.workspace.resolve()),
-                   GITHUB_JOB_NAME="ppu-sanity")
+                   GITHUB_JOB_NAME="ppu-sanity", CLUSTER_RUN_ARCHIVE_ID="arch-inv-1",
+                   CLUSTER_RUN_INVOCATION_ID="inv-1")
         env.update(env_overrides)
         return subprocess.run([self.bash, str(ACTION / "scripts" / "archive-logs.sh")],
                               env=env, text=True, capture_output=True, timeout=20)
 
+    def _emit_phase_log(self, log_dir, phase, logfile, cmd, archive_id="arch-inv-1", job_name="fixture-job"):
+        env = dict(self.env, INPUT_LOG_DIR=str(log_dir), GITHUB_WORKSPACE=str(self.workspace.resolve()),
+                   JOB_NAME=job_name, CLUSTER_RUN_ARCHIVE_ID=archive_id)
+        return subprocess.run(self.wrapper(phase, logfile, cmd),
+                              env=env, text=True, capture_output=True, timeout=15)
+
     def test_archive_logs_opt_in_noop_when_unconfigured(self):
         resolved_root = self.root.resolve()
         log_dir = resolved_root / "noop-logs"
-        (log_dir / "fixture-job").mkdir(parents=True)
-        (log_dir / "fixture-job" / "monitor.log").write_text("secret\n")
+        # With archive_id empty (default), with-log-dir.sh must not create .archive-manifests.
+        wres = self._emit_phase_log(log_dir, "monitor", "monitor.log", "echo secret", archive_id="")
+        self.assertEqual(wres.returncode, 0, wres.stdout + wres.stderr)
+        self.assertFalse((log_dir / ".archive-manifests").exists())
         results = resolved_root / "noop-results"
         results.mkdir(mode=0o755)
         cases = (
@@ -2052,16 +2077,19 @@ class StagingTests(unittest.TestCase):
     def test_archive_logs_copies_job_logs_snapshots_and_setup_privately(self):
         resolved_root = self.root.resolve()
         log_dir = resolved_root / "arch-logs"
-        (log_dir / "_setup").mkdir(parents=True)
-        (log_dir / "_setup" / "setup-1234-1.log").write_text("setup-secret-line\n")
+        self.assertEqual(self._emit_phase_log(
+            log_dir, "setup", "setup-1234-1.log", "echo setup-secret-line", archive_id="arch1-aaaa", job_name=""
+        ).returncode, 0)
         (log_dir / "_setup" / "setup-9999-1.log").write_text("other-run-setup\n")
-        job_dir = log_dir / "fixture-job"
-        job_dir.mkdir(parents=True)
         for phase in ("stage", "submit", "monitor", "cleanup", "summary"):
-            (job_dir / f"{phase}.log").write_text(f"{phase}-private-marker\n")
+            self.assertEqual(self._emit_phase_log(
+                log_dir, phase, f"{phase}.log", f"echo {phase}-private-marker", archive_id="arch1-aaaa"
+            ).returncode, 0)
+        job_dir = log_dir / "fixture-job"
+        (job_dir / ".pod-snapshot-stamp").write_text("1234:1:inv-1")
         for snap in ("pod-status.json", "pod-status-worker-0.json", "pod-events.json"):
             (job_dir / snap).write_text(f'{{"file":"{snap}"}}\n')
-        (job_dir / ".pod-snapshot-stamp").write_text("1234:1:inv\n")
+        (job_dir / "notes.json").write_text('{"unrelated":true}\n')
         (log_dir / "other-job").mkdir(parents=True)
         (log_dir / "other-job" / "monitor.log").write_text("other-job-secret\n")
 
@@ -2073,6 +2101,8 @@ class StagingTests(unittest.TestCase):
             "INPUT_LOG_DIR": str(log_dir),
             "INPUT_ARCHIVE_LOGS_SUBPATH": "sglang/logs/sglang",
             "PPU_CI_PRIVATE_RESULTS_ROOT": str(results),
+            "CLUSTER_RUN_ARCHIVE_ID": "arch1-aaaa",
+            "CLUSTER_RUN_INVOCATION_ID": "inv-1",
         })
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(res.stderr, "")
@@ -2096,32 +2126,133 @@ class StagingTests(unittest.TestCase):
             self.assertEqual((dest_job / name).stat().st_mode & 0o777, 0o600)
         self.assertEqual((dest_job / "monitor.log").read_text(), "monitor-private-marker\n")
         self.assertEqual((dest_job / "setup-1234-1.log").read_text(), "setup-secret-line\n")
+        self.assertFalse((dest_job / "notes.json").exists())
         self.assertFalse((run_dir / "other-job").exists())
 
         # Parallel matrix sibling archives into the same run_dir without collision.
         log_dir2 = resolved_root / "arch-logs-2"
-        (log_dir2 / "_setup").mkdir(parents=True)
-        (log_dir2 / "_setup" / "setup-1234-1.log").write_text("setup-board-2\n")
-        (log_dir2 / "fixture-job-board2").mkdir(parents=True)
-        (log_dir2 / "fixture-job-board2" / "monitor.log").write_text("board-2-log\n")
+        self.assertEqual(self._emit_phase_log(
+            log_dir2, "setup", "setup-1234-1.log", "echo setup-board-2", archive_id="arch2-bbbb", job_name=""
+        ).returncode, 0)
+        self.assertEqual(self._emit_phase_log(
+            log_dir2, "monitor", "monitor.log", "echo board-2-log", archive_id="arch2-bbbb", job_name="fixture-job-board2"
+        ).returncode, 0)
         res2 = self._run_archive_logs({
             "INPUT_LOG_DIR": str(log_dir2),
             "INPUT_ARCHIVE_LOGS_SUBPATH": "sglang/logs/sglang",
             "PPU_CI_PRIVATE_RESULTS_ROOT": str(results),
             "JOB_NAME": "fixture-job-board2",
+            "CLUSTER_RUN_ARCHIVE_ID": "arch2-bbbb",
+            "CLUSTER_RUN_INVOCATION_ID": "inv-2",
         })
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
         self.assertIn("[cluster-run] phase=archive status=completed", res2.stdout)
         self.assertEqual((run_dir / "fixture-job-board2" / "monitor.log").read_text(), "board-2-log\n")
         self.assertEqual((dest_job / "setup-1234-1.log").read_text(), "setup-secret-line\n")
 
+    def test_archive_logs_isolates_repeated_same_job_name_invocations_and_snapshots(self):
+        resolved_root = self.root.resolve()
+        log_dir = resolved_root / "repeat-logs"
+        results = resolved_root / "repeat-results"
+        results.mkdir(mode=0o700)
+        results.chmod(0o700)
+
+        # First invocation runs setup, stage, monitor and writes stamped pod snapshots + unrelated JSON.
+        self.assertEqual(self._emit_phase_log(
+            log_dir, "setup", "setup-1234-1.log", "echo inv1-setup", archive_id="first111-aaaa", job_name=""
+        ).returncode, 0)
+        self.assertEqual(self._emit_phase_log(
+            log_dir, "stage", "stage.log", "echo inv1-stage", archive_id="first111-aaaa"
+        ).returncode, 0)
+        self.assertEqual(self._emit_phase_log(
+            log_dir, "monitor", "monitor.log", "echo inv1-monitor", archive_id="first111-aaaa"
+        ).returncode, 0)
+        job_dir = log_dir / "fixture-job"
+        (job_dir / ".pod-snapshot-stamp").write_text("1234:1:inv-1")
+        (job_dir / "pod-status.json").write_text('{"inv":1}\n')
+        (job_dir / "notes.json").write_text('{"note":"ignore-me"}\n')
+
+        res1 = self._run_archive_logs({
+            "INPUT_LOG_DIR": str(log_dir),
+            "INPUT_ARCHIVE_LOGS_SUBPATH": "sglang/logs/sglang",
+            "PPU_CI_PRIVATE_RESULTS_ROOT": str(results),
+            "CLUSTER_RUN_ARCHIVE_ID": "first111-aaaa",
+            "CLUSTER_RUN_INVOCATION_ID": "inv-1",
+        })
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        self.assertIn("[cluster-run] phase=archive status=completed", res1.stdout)
+        run_dir = results / "sglang" / "logs" / "sglang" / "1234-1"
+        first_dest = run_dir / "fixture-job"
+        self.assertEqual({p.name for p in first_dest.iterdir()},
+                         {"setup-1234-1.log", "stage.log", "monitor.log", "pod-status.json"})
+
+        # Second invocation reuses log_dir and JOB_NAME, appends setup + stage, fails before monitor,
+        # and leaves old monitor.log, stale inv-1 pod-status.json, and notes.json in log_dir.
+        self.assertEqual(self._emit_phase_log(
+            log_dir, "setup", "setup-1234-1.log", "echo inv2-setup", archive_id="second22-bbbb", job_name=""
+        ).returncode, 0)
+        self.assertEqual(self._emit_phase_log(
+            log_dir, "stage", "stage.log", "echo inv2-stage-fail; exit 1", archive_id="second22-bbbb"
+        ).returncode, 1)
+        res2 = self._run_archive_logs({
+            "INPUT_LOG_DIR": str(log_dir),
+            "INPUT_ARCHIVE_LOGS_SUBPATH": "sglang/logs/sglang",
+            "PPU_CI_PRIVATE_RESULTS_ROOT": str(results),
+            "CLUSTER_RUN_ARCHIVE_ID": "second22-bbbb",
+            "CLUSTER_RUN_INVOCATION_ID": "inv-2",
+        })
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertIn("[cluster-run] phase=archive status=completed", res2.stdout)
+
+        # Second invocation must land in a brand-new exclusive directory with ONLY its own byte slices.
+        second_dest = run_dir / "fixture-job-second22"
+        self.assertTrue(second_dest.is_dir())
+        self.assertEqual(second_dest.stat().st_mode & 0o777, 0o700)
+        self.assertEqual({p.name for p in second_dest.iterdir()}, {"setup-1234-1.log", "stage.log"})
+        self.assertEqual((second_dest / "setup-1234-1.log").read_text(), "inv2-setup\n")
+        self.assertEqual((second_dest / "stage.log").read_text(), "inv2-stage-fail\n")
+        # First invocation's archive stays intact.
+        self.assertEqual((first_dest / "stage.log").read_text(), "inv1-stage\n")
+        self.assertEqual((first_dest / "monitor.log").read_text(), "inv1-monitor\n")
+        self.assertEqual((first_dest / "pod-status.json").read_text(), '{"inv":1}\n')
+
+    def test_archive_logs_captures_sigkilled_step_slice(self):
+        resolved_root = self.root.resolve()
+        log_dir = resolved_root / "sigkill-logs"
+        results = resolved_root / "sigkill-results"
+        results.mkdir(mode=0o700)
+        results.chmod(0o700)
+        self.assertEqual(self._emit_phase_log(
+            log_dir, "monitor", "monitor.log", "echo prior-inv-line", archive_id="old-arch"
+        ).returncode, 0)
+        wres = self._emit_phase_log(
+            log_dir, "monitor", "monitor.log", "echo before-sigkill; kill -9 $$", archive_id="kill-arch"
+        )
+        self.assertEqual(wres.returncode, 137)
+        res = self._run_archive_logs({
+            "INPUT_LOG_DIR": str(log_dir),
+            "INPUT_ARCHIVE_LOGS_SUBPATH": "sglang/logs",
+            "PPU_CI_PRIVATE_RESULTS_ROOT": str(results),
+            "CLUSTER_RUN_ARCHIVE_ID": "kill-arch",
+            "CLUSTER_RUN_INVOCATION_ID": "inv-kill",
+        })
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("[cluster-run] phase=archive status=completed", res.stdout)
+        dest_log = results / "sglang" / "logs" / "1234-1" / "fixture-job" / "monitor.log"
+        self.assertEqual(dest_log.read_text(), "before-sigkill\n")
+
     def test_archive_logs_early_failure_without_job_name(self):
         resolved_root = self.root.resolve()
         log_dir = resolved_root / "early-logs"
-        (log_dir / "_setup").mkdir(parents=True)
-        (log_dir / "_setup" / "setup-1234-1.log").write_text("kubectl-failed\n")
-        (log_dir / "_setup" / "cleanup.log").write_text("early-cleanup\n")
-        (log_dir / "_setup" / "summary.log").write_text("early-summary\n")
+        self.assertEqual(self._emit_phase_log(
+            log_dir, "setup", "setup-1234-1.log", "echo kubectl-failed; exit 1", archive_id="early111-aaaa", job_name=""
+        ).returncode, 1)
+        self.assertEqual(self._emit_phase_log(
+            log_dir, "cleanup", "cleanup.log", "echo early-cleanup", archive_id="early111-aaaa", job_name=""
+        ).returncode, 0)
+        self.assertEqual(self._emit_phase_log(
+            log_dir, "summary", "summary.log", "echo early-summary", archive_id="early111-aaaa", job_name=""
+        ).returncode, 0)
         (log_dir / "_setup" / "setup-9999-1.log").write_text("stale-other-run\n")
         results = resolved_root / "early-results"
         results.mkdir(mode=0o700)
@@ -2132,25 +2263,52 @@ class StagingTests(unittest.TestCase):
             "INPUT_ARCHIVE_LOGS_SUBPATH": "sglang/logs/sglang",
             "PPU_CI_PRIVATE_RESULTS_ROOT": str(results),
             "JOB_NAME": "",
+            "CLUSTER_RUN_ARCHIVE_ID": "early111-aaaa",
+            "CLUSTER_RUN_INVOCATION_ID": "",
             "GITHUB_JOB_NAME": "ppu-sanity (ZW-M890P)",
         })
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("[cluster-run] phase=archive status=completed", res.stdout)
         run_dir = results / "sglang" / "logs" / "sglang" / "1234-1"
-        children = list(run_dir.iterdir())
-        self.assertEqual(len(children), 1)
-        folder = children[0]
-        self.assertTrue(folder.name.startswith("_setup-ppu-sanity--ZW-M890P-"))
+        folder = run_dir / "_setup-ppu-sanity--ZW-M890P-early111"
+        self.assertTrue(folder.is_dir())
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         self.assertEqual({p.name for p in folder.iterdir()}, {"setup-1234-1.log", "cleanup.log", "summary.log"})
         for p in folder.iterdir():
             self.assertEqual(p.stat().st_mode & 0o777, 0o600)
 
+    def test_archive_logs_rejects_log_dir_inside_workspace(self):
+        resolved_root = self.root.resolve()
+        ws = self.workspace.resolve()
+        ws_log_dir = ws / "private-logs"
+        (ws_log_dir / "_setup").mkdir(parents=True)
+        (ws_log_dir / "_setup" / "cleanup.log").write_text("ws-secret\n")
+        (ws_log_dir / ".archive-manifests").mkdir(mode=0o700)
+        (ws_log_dir / ".archive-manifests" / "ws-arch.tsv").write_text(
+            "START\tcleanup\t_setup\tcleanup.log\t0\nEND\tcleanup\t_setup\tcleanup.log\t0\t10\n"
+        )
+        results = resolved_root / "ws-reject-results"
+        results.mkdir(mode=0o700)
+        results.chmod(0o700)
+        # Producer rejects log_dir inside GITHUB_WORKSPACE; consumer must also reject it.
+        res = self._run_archive_logs({
+            "INPUT_LOG_DIR": str(ws_log_dir),
+            "INPUT_ARCHIVE_LOGS_SUBPATH": "sglang/logs",
+            "PPU_CI_PRIVATE_RESULTS_ROOT": str(results),
+            "JOB_NAME": "",
+            "CLUSTER_RUN_ARCHIVE_ID": "ws-arch",
+        })
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("::warning::[cluster-run] private log archival skipped or failed", res.stdout)
+        self.assertNotIn("status=completed", res.stdout)
+        self.assertEqual(list(results.iterdir()), [])
+
     def test_archive_logs_rejects_unsafe_inputs_and_paths(self):
         resolved_root = self.root.resolve()
         log_dir = resolved_root / "safe-logs"
-        (log_dir / "fixture-job").mkdir(parents=True)
-        (log_dir / "fixture-job" / "monitor.log").write_text("secret-payload\n")
+        self.assertEqual(self._emit_phase_log(
+            log_dir, "monitor", "monitor.log", "echo secret-payload", archive_id="arch-inv-1"
+        ).returncode, 0)
         runner_temp = resolved_root / "runner-temp"
         runner_temp.mkdir(exist_ok=True)
         good_results = resolved_root / "good-results"
@@ -2170,6 +2328,7 @@ class StagingTests(unittest.TestCase):
         ws_results.chmod(0o700)
 
         bad_cases = [
+            ("missing_archive_id", {"INPUT_ARCHIVE_LOGS_SUBPATH": "sglang/logs", "PPU_CI_PRIVATE_RESULTS_ROOT": str(good_results), "CLUSTER_RUN_ARCHIVE_ID": ""}),
             ("abs_subpath", {"INPUT_ARCHIVE_LOGS_SUBPATH": "/sglang/logs", "PPU_CI_PRIVATE_RESULTS_ROOT": str(good_results)}),
             ("dotdot_subpath", {"INPUT_ARCHIVE_LOGS_SUBPATH": "sglang/../escape", "PPU_CI_PRIVATE_RESULTS_ROOT": str(good_results)}),
             ("deep_subpath", {"INPUT_ARCHIVE_LOGS_SUBPATH": "a/b/c/d/e/f/g", "PPU_CI_PRIVATE_RESULTS_ROOT": str(good_results)}),
@@ -2214,10 +2373,13 @@ class StagingTests(unittest.TestCase):
         self.assertIn("::warning::[cluster-run] private log archival skipped or failed", res.stdout)
         self.assertFalse((permissive_run / "fixture-job").exists())
 
-        # Symlink inside source log_dir must abort before creating destination dirs.
+        # Symlink replacing a manifest-referenced source log must abort before creating destination dirs.
         tampered_logs = resolved_root / "tampered-logs"
-        (tampered_logs / "fixture-job").mkdir(parents=True)
-        (tampered_logs / "fixture-job" / "evil.log").symlink_to(self.workspace.resolve())
+        self.assertEqual(self._emit_phase_log(
+            tampered_logs, "monitor", "monitor.log", "echo ok", archive_id="arch-inv-1"
+        ).returncode, 0)
+        (tampered_logs / "fixture-job" / "monitor.log").unlink()
+        (tampered_logs / "fixture-job" / "monitor.log").symlink_to(self.workspace.resolve())
         clean_results = resolved_root / "clean-results"
         clean_results.mkdir(mode=0o700)
         clean_results.chmod(0o700)
@@ -2233,11 +2395,14 @@ class StagingTests(unittest.TestCase):
     def test_archive_logs_warns_on_mid_loop_cp_or_chmod_failure(self):
         resolved_root = self.root.resolve()
         log_dir = resolved_root / "io-fail-logs"
-        (log_dir / "fixture-job").mkdir(parents=True)
-        (log_dir / "fixture-job" / "a-first.log").write_text("first\n")
-        (log_dir / "fixture-job" / "z-last.log").write_text("last\n")
+        self.assertEqual(self._emit_phase_log(
+            log_dir, "stage", "stage.log", "echo first", archive_id="arch-inv-1"
+        ).returncode, 0)
+        self.assertEqual(self._emit_phase_log(
+            log_dir, "monitor", "monitor.log", "echo last", archive_id="arch-inv-1"
+        ).returncode, 0)
 
-        for fail_tool, trigger_substr in (("cp", "a-first.log"), ("chmod", ".archive-tmp-")):
+        for fail_tool, trigger_substr in (("cp", "stage.log"), ("chmod", ".archive-tmp-")):
             with self.subTest(fail_tool=fail_tool):
                 results = resolved_root / f"io-results-{fail_tool}"
                 results.mkdir(mode=0o700)
@@ -2253,7 +2418,6 @@ class StagingTests(unittest.TestCase):
                         f"exec {shlex.quote(real_tool)} \"$@\"\n"
                     )
                 else:
-                    # Succeed on first file, fail on second (last) file.
                     shim_script = (
                         f"#!/usr/bin/env bash\n"
                         f"n=0; [ -f {shlex.quote(str(marker))} ] && n=$(< {shlex.quote(str(marker))})\n"
@@ -2277,7 +2441,7 @@ class StagingTests(unittest.TestCase):
                 dest_job = results / "sglang" / "logs" / "1234-1" / "fixture-job"
                 self.assertFalse(any(p.name.startswith(".archive-tmp-") for p in dest_job.iterdir()))
                 if fail_tool == "cp":
-                    self.assertFalse((dest_job / "z-last.log").exists())
+                    self.assertFalse((dest_job / "monitor.log").exists())
 
     def test_yaml_inline_bash_syntax(self):
         scripts = [step["run"] for step in self.action["runs"]["steps"] if "run" in step]
