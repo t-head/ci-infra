@@ -128,6 +128,7 @@ that name. Existing destinations are kept as-is, while missing paths are warning
 | `job_suffix` | no | | Readable segment of resource names; a unique hash is always appended |
 | `dmesg_policy` | no | `never` | No logs with `never`; either `on_failure` or `always` enables collection, printing and NAS storage |
 | `log_dir` | no | | Runner-local absolute directory outside `GITHUB_WORKSPACE`; when set, detailed step logs go to private files instead of the workflow console |
+| `archive_logs_subpath` | no | | Optional relative subpath under the runner's `PPU_CI_PRIVATE_RESULTS_ROOT` where private `log_dir` files are archived at job end (requires `log_dir`, best-effort) |
 
 Changing `cleanup_policy` cannot keep pods or other job resources, which are removed
 for all terminal states. The current implementation treats `on_failure` exactly like
@@ -208,6 +209,16 @@ with `0700` permissions and each log file with `0600`, while the caller's origin
   outer `JOB_NAME` cannot escape the log directory. If private logging becomes
   unavailable, the `cleanup` phase still runs (with a console warning) so cluster
   resources are always removed; other phases fail closed.
+
+- When `archive_logs_subpath` is also set (for example `sglang/logs/sglang`) and the
+  runner exports `PPU_CI_PRIVATE_RESULTS_ROOT`, `with-log-dir.sh` records exact per-invocation
+  log byte ranges in a private manifest under `${log_dir}/.archive-manifests/`, and a final
+  `always()` step copies only this invocation's log slices and invocation-stamped pod-snapshot
+  JSON files into an exclusive `0700` directory under
+  `${PPU_CI_PRIVATE_RESULTS_ROOT}/${archive_logs_subpath}/${run_id}-${run_attempt}/${job_folder}/`
+  with `0600` files. Leaving `archive_logs_subpath` empty or `PPU_CI_PRIVATE_RESULTS_ROOT`
+  unset skips archival silently with no behavior change; invalid paths or I/O errors emit
+  only a path-free warning without altering the job outcome.
 
 Because GitHub Actions prints non-secret action inputs in step headers, public-repository
 callers should source `log_dir` from a secret or emit `::add-mask::` before invoking the
