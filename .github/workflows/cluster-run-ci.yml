@@ -533,10 +533,13 @@ jobs:
             minutes: 10
           - label: master-timeout
             setup: 'export CI_MASTER_SETUP="setup-$RANK"'
-            workload: 'printf started > "$CI_MASTER_PROOF_DIR/timeout-command-started"; chmod 0644 "$CI_MASTER_PROOF_DIR/timeout-command-started"; sleep 300'
+            # The window must exceed two-node master preparation (SSH setup plus
+            # the cross-node smoke verification, ~272s on the C cluster) so the
+            # command really starts and writes its proof before the deadline.
+            workload: 'printf started > "$CI_MASTER_PROOF_DIR/timeout-command-started"; chmod 0644 "$CI_MASTER_PROOF_DIR/timeout-command-started"; sleep 900'
             expected_status: timeout
             expected_outcome: failure
-            minutes: 3
+            minutes: 8
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
