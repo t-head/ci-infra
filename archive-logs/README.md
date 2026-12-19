@@ -20,10 +20,14 @@ disappear with the ephemeral runner pod.
 ```
 
 The directory is copied to
-`<PPU_CI_PRIVATE_RESULTS_ROOT>/<subpath>/<run_id>-<run_attempt>/`, preserving the
-per-job layout that already exists inside `log_dir`, including pod snapshot files.
-`PPU_CI_PRIVATE_RESULTS_ROOT` comes from the runner environment and is masked;
-`subpath` is caller-chosen. Archived directories are 0700 and files 0600.
+`<PPU_CI_PRIVATE_RESULTS_ROOT>/<subpath>/<run_id>-<run_attempt>/<runner_name>/`,
+preserving the per-job layout that already exists inside `log_dir`, including pod
+snapshot files. `PPU_CI_PRIVATE_RESULTS_ROOT` comes from the runner environment and
+is masked; `subpath` is caller-chosen. Archived directories are 0700 and files 0600.
+The runner name keeps parallel jobs and matrix legs from overwriting each other's
+logs, while repeated archival within one job tops up the same directory. The full
+destination is also exposed as the `destination` step output. Symlinks found in
+`log_dir` are not archived, so archived content cannot point outside the store.
 
 ## Guarantees
 

@@ -33,6 +33,8 @@ class ArchiveLogsTests(unittest.TestCase):
             "INPUT_LOG_DIR": str(self.logs),
             "INPUT_SUBPATH": "sglang/logs",
             "PPU_CI_PRIVATE_RESULTS_ROOT": str(self.store),
+            "RUNNER_NAME": "test-runner-1",
+            "GITHUB_OUTPUT": str(self.root / "outputs"),
         }
 
     def run_action(self, **env):
@@ -40,7 +42,7 @@ class ArchiveLogsTests(unittest.TestCase):
                               text=True, capture_output=True, timeout=60)
 
     def dest(self):
-        return self.store / "sglang" / "logs" / "100-2"
+        return self.store / "sglang" / "logs" / "100-2" / "test-runner-1"
 
     def test_archives_tree_with_private_modes(self):
         result = self.run_action()
@@ -96,11 +98,12 @@ class ArchiveLogsTests(unittest.TestCase):
 
     def test_destination_collision_with_file_only_warns(self):
         self.store.mkdir(parents=True)
-        (self.store / "sglang" / "logs").mkdir(parents=True)
-        (self.store / "sglang" / "logs" / "100-2").write_text("not a directory")
+        (self.store / "sglang" / "logs" / "100-2").mkdir(parents=True)
+        (self.store / "sglang" / "logs" / "100-2" / "test-runner-1").write_text("not a directory")
         result = self.run_action()
         self.assertEqual(result.returncode, 0)
-        self.assertIn("::warning::archive-logs: archival failed", result.stdout)
+        self.assertIn("::warning::archive-logs: destination has a symlinked or non-directory component",
+                      result.stdout)
 
     def test_existing_archive_is_topped_up_not_duplicated(self):
         self.assertEqual(self.run_action().returncode, 0)
@@ -108,6 +111,37 @@ class ArchiveLogsTests(unittest.TestCase):
         self.assertEqual(self.run_action().returncode, 0)
         self.assertEqual((self.dest() / "job-a" / "cleanup.log").read_text(), "cleanup\n")
         self.assertEqual(len(list(self.dest().rglob("monitor.log"))), 1)
+
+    def test_root_and_dot_segments_are_rejected(self):
+        for log_dir in ("/", str(self.logs) + "/../logs"):
+            with self.subTest(log_dir=log_dir):
+                result = self.run_action(INPUT_LOG_DIR=log_dir)
+                self.assertEqual(result.returncode, 0)
+                self.assertFalse(self.store.exists())
+
+    def test_symlinks_inside_logs_are_not_archived(self):
+        outside = self.root / "secret.txt"
+        outside.write_text("secret")
+        (self.logs / "job-a" / "linked.txt").symlink_to(outside)
+        result = self.run_action()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.dest() / "job-a" / "linked.txt").exists())
+        self.assertFalse((self.dest() / "job-a" / "linked.txt").is_symlink())
+
+    def test_destination_is_reported_as_an_output(self):
+        result = self.run_action()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outputs = (self.root / "outputs").read_text()
+        reported = next(line.split("=", 1)[1] for line in outputs.splitlines() if line.startswith("destination="))
+        self.assertEqual(os.path.realpath(reported), os.path.realpath(self.dest()))
+
+    def test_distinct_runners_do_not_overwrite_each_other(self):
+        self.assertEqual(self.run_action().returncode, 0)
+        (self.logs / "_setup" / "setup-1.log").write_text("other-runner\n")
+        self.assertEqual(self.run_action(RUNNER_NAME="test-runner-2").returncode, 0)
+        other = self.store / "sglang" / "logs" / "100-2" / "test-runner-2" / "_setup" / "setup-1.log"
+        self.assertEqual(other.read_text(), "other-runner\n")
+        self.assertEqual((self.dest() / "_setup" / "setup-1.log").read_text(), "setup\n")
 
 
 if __name__ == "__main__":

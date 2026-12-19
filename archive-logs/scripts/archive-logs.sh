@@ -25,17 +25,21 @@ main() (
   set -euo pipefail
   umask 077
   local root="${PPU_CI_PRIVATE_RESULTS_ROOT:-}" log_dir="${INPUT_LOG_DIR:-}" subpath="${INPUT_SUBPATH:-}"
-  local run_dir ws dest
+  local run_dir ws dest dest_root
 
   [ -n "$root" ] || { warn "PPU_CI_PRIVATE_RESULTS_ROOT is unset; nothing archived"; exit 0; }
   [ -d "$log_dir" ] || { warn "log_dir is absent; nothing to archive"; exit 0; }
   case "$root" in /*) ;; *) warn "results root must be an absolute path"; exit 0 ;; esac
   case "$root" in *[[:cntrl:]]*) warn "results root contains control characters"; exit 0 ;; esac
   while [ "$root" != "/" ] && [ "$root" != "${root%/}" ]; do root=${root%/}; done
-  [ "$root" != "/" ] || { warn "results root must not be /"; exit 0; }
+  case "$root" in /) warn "results root must not be /"; exit 0 ;; esac
   case "$log_dir" in /*) ;; *) warn "log_dir must be an absolute path"; exit 0 ;; esac
   case "$log_dir" in *[[:cntrl:]]*) warn "log_dir contains control characters"; exit 0 ;; esac
   while [ "$log_dir" != "/" ] && [ "$log_dir" != "${log_dir%/}" ]; do log_dir=${log_dir%/}; done
+  case "$log_dir" in /) warn "log_dir must not be /"; exit 0 ;; esac
+  # Normalized absolute paths only: no dot segments and no duplicate separators.
+  case "$root/" in *//*|*/./*|*/../*) warn "results root must be normalized"; exit 0 ;; esac
+  case "$log_dir/" in *//*|*/./*|*/../*) warn "log_dir must be normalized"; exit 0 ;; esac
   case "$subpath" in ''|/*|*'//'*) warn "subpath must be a relative path"; exit 0 ;; esac
   case "$subpath" in *[[:cntrl:]]*) warn "subpath contains control characters"; exit 0 ;; esac
   case "/$subpath/" in */../*|*/./*) warn "subpath must not contain . or .. segments"; exit 0 ;; esac
@@ -49,31 +53,43 @@ main() (
       ;;
   esac
 
+  dest_root="$root/$subpath"
   if [ -n "${GITHUB_WORKSPACE:-}" ]; then
     ws="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
     case "$log_dir" in "$ws"|"$ws"/*) warn "log_dir must be outside GITHUB_WORKSPACE"; exit 0 ;; esac
-    case "$root" in "$ws"|"$ws"/*) warn "results root must be outside GITHUB_WORKSPACE"; exit 0 ;; esac
+    case "$dest_root" in "$ws"|"$ws"/*) warn "destination must be outside GITHUB_WORKSPACE"; exit 0 ;; esac
   fi
   check_path "$log_dir" || { warn "log_dir has a symlinked or non-directory component"; exit 0; }
-  check_path "$root" || { warn "results root has a symlinked or non-directory component"; exit 0; }
 
   run_dir="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}"
-  dest="$root/$subpath/$run_dir"
+  # Parallel jobs and matrix legs share run id and attempt, so each producer gets
+  # its own directory; top-ups inside one job reuse it because the runner name
+  # is stable for the whole job.
+  dest="$dest_root/$run_dir/${RUNNER_NAME:-${GITHUB_JOB:-manual}}"
+  check_path "$dest" || { warn "destination has a symlinked or non-directory component"; exit 0; }
+
   mkdir -p -- "$dest"
   chmod 0700 "$dest"
   cp -R -P -- "$log_dir/." "$dest/"
+  # Never archive symlinks: they would point outside private storage.
+  find "$dest" -type l -delete
   find "$dest" -type d -exec chmod 0700 {} +
   find "$dest" -type f -exec chmod 0600 {} +
   printf 'archive-logs: archived %s file(s)\n' "$(find "$dest" -type f | wc -l | tr -d ' ')"
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf 'destination=%s\n' "$dest" >> "$GITHUB_OUTPUT"
+  fi
 )
 
 if [ -n "${PPU_CI_PRIVATE_RESULTS_ROOT:-}" ]; then
   _mask="${PPU_CI_PRIVATE_RESULTS_ROOT//%/%25}"
+  _mask="${_mask//$'\r'/%0D}"
+  _mask="${_mask//$'\n'/%0A}"
   printf '::add-mask::%s\n' "$_mask"
 fi
-# Call main as a plain command: inside an `if ! main` condition bash ignores
-# errexit, so a mid-loop failure would not abort the copy.
-main
+# Suppress main's stderr (I/O diagnostics contain local paths) and keep the
+# path-free failure warning. main runs as a plain command so errexit applies.
+main 2>/dev/null
 rc=$?
 if [ "$rc" -ne 0 ]; then
   warn "archival failed; the job result is unchanged"
