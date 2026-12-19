@@ -1,0 +1,43 @@
+# Archive Logs
+
+Best-effort archival of a runner-local log directory into persistent private
+storage, for callers of `cluster-run` (or any step) whose logs would otherwise
+disappear with the ephemeral runner pod.
+
+```yaml
+- name: Run workload on PPU
+  uses: t-head/ci-infra/cluster-run@main
+  with:
+    log_dir: ${{ runner.temp }}/cluster-run-logs
+    # ...existing inputs
+
+- name: Archive private logs
+  if: always()
+  uses: t-head/ci-infra/archive-logs@main
+  with:
+    log_dir: ${{ runner.temp }}/cluster-run-logs
+    subpath: sglang/logs/sglang
+```
+
+The directory is copied to
+`<PPU_CI_PRIVATE_RESULTS_ROOT>/<subpath>/<run_id>-<run_attempt>/`, preserving the
+per-job layout that already exists inside `log_dir`, including pod snapshot files.
+`PPU_CI_PRIVATE_RESULTS_ROOT` comes from the runner environment and is masked;
+`subpath` is caller-chosen. Archived directories are 0700 and files 0600.
+
+## Guarantees
+
+- **Never changes the job result.** An unset results root, a missing `log_dir`, an
+  invalid path or any I/O failure emits a path-free `::warning::` and exits 0.
+  Run the step with `if: always()` so cleanup and dmesg output are included.
+- **No change to the producing action.** Logging still happens on the runner's
+  local disk during the run, so a storage hiccup can only cost the archive, never
+  the CI job itself.
+- Paths must be absolute, outside `GITHUB_WORKSPACE`, and free of symlinked
+  components. `subpath` must be relative and must not contain `.` or `..`.
+
+## Scope note
+
+The results root is an ordinary path, not a credential. It is readable by whatever
+can read the runner environment; do not place secrets in it or in the archived
+content you intend to keep private from the workload itself.
