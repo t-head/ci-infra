@@ -190,13 +190,15 @@ jobs:
             nodes: 0
             devices: 1
             board_type: ZW-M890P
-          - label: eight 890P cards
+          # Gang and multi-device coverage does not need whole nodes; on the
+          # shared C pool whole-node requests are the most likely to starve.
+          - label: two 890P cards
             nodes: 0
-            devices: 8
+            devices: 2
             board_type: ZW-M890P
           - label: two 890P workers
             nodes: 2
-            devices: 8
+            devices: 1
             board_type: ZW-M890P
           - label: two 890P workers in one automatic ICN rack
             nodes: 2
@@ -225,9 +227,9 @@ jobs:
             nodes: 0
             devices: 1
             board_type: ZW-810E
-          - label: eight 810E cards
+          - label: two 810E cards
             nodes: 0
-            devices: 8
+            devices: 2
             board_type: OAM-810E
           - label: two 810E workers in one automatic segment
             nodes: 2
@@ -883,7 +885,7 @@ jobs:
             devices: 1
           - label: two workers
             nodes: 2
-            devices: 8
+            devices: 1
     runs-on: sail-cluster-c-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
