@@ -47,8 +47,6 @@ jobs:
       image: ghcr.io/actions/actions-runner:latest
     env:
       PPU_CI_PRIVATE_RESULTS_ROOT: /wl_nas/devops/archive-logs-ci
-    outputs:
-      destination: ${{ steps.archive.outputs.destination }}
     steps:
       - name: Fetch this revision
         uses: actions/checkout@v4
@@ -72,7 +70,6 @@ jobs:
             ppu-smi
 
       - name: Archive private logs
-        id: archive
         if: always()
         uses: $/archive-logs
         with:
@@ -93,14 +90,22 @@ jobs:
       - name: Assert archived content and permissions
         shell: bash
         env:
-          ARCHIVE_DIR: ${{ needs.produce.outputs.destination }}
+          ARCHIVE_ROOT: /wl_nas/devops/archive-logs-ci/e2e/${{ github.run_id }}-${{ github.run_attempt }}
+          PRODUCE_RESULT: ${{ needs.produce.result }}
         run: |
           set -euo pipefail
-          if [ -z "$ARCHIVE_DIR" ] || [ ! -d "$ARCHIVE_DIR" ]; then
-            echo "no archive was produced; nothing to assert"
+          if [ ! -d "$ARCHIVE_ROOT" ]; then
+            if [ "$PRODUCE_RESULT" = success ]; then
+              echo "::error::archive directory is missing after a successful produce"
+              exit 1
+            fi
+            echo "produce failed and no archive exists; nothing to assert"
             exit 0
           fi
-          root="$ARCHIVE_DIR"
+          # The archive is namespaced by runner name; job outputs would be dropped
+          # by GitHub because they contain masked values, so locate it on disk.
+          root="$(find "$ARCHIVE_ROOT" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+          test -n "$root"
           test -d "$root/_setup"
           monitor="$(find "$root" -name monitor.log -type f -print -quit)"
           test -n "$monitor"
@@ -116,9 +121,7 @@ jobs:
         if: always()
         shell: bash
         env:
-          ARCHIVE_DIR: ${{ needs.produce.outputs.destination }}
+          ARCHIVE_ROOT: /wl_nas/devops/archive-logs-ci/e2e/${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          if [ -n "$ARCHIVE_DIR" ] && [ -d "$ARCHIVE_DIR" ]; then
-            rm -rf -- "$ARCHIVE_DIR"
-          fi
+          rm -rf -- "$ARCHIVE_ROOT"
           rmdir -- "/wl_nas/devops/archive-logs-ci/e2e" 2>/dev/null || true

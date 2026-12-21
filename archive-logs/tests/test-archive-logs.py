@@ -143,6 +143,47 @@ class ArchiveLogsTests(unittest.TestCase):
         self.assertEqual(other.read_text(), "other-runner\n")
         self.assertEqual((self.dest() / "_setup" / "setup-1.log").read_text(), "setup\n")
 
+    def test_log_dir_ancestor_of_workspace_is_rejected(self):
+        result = self.run_action(INPUT_LOG_DIR=str(self.root))
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse(self.store.exists())
+        self.assertIn("must not contain each other", result.stdout)
+
+    def test_destination_overlapping_log_dir_is_rejected(self):
+        result = self.run_action(PPU_CI_PRIVATE_RESULTS_ROOT=str(self.logs))
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("must not overlap", result.stdout)
+
+    def test_bare_root_emits_no_mask(self):
+        result = self.run_action(PPU_CI_PRIVATE_RESULTS_ROOT="/")
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn("::add-mask::", result.stdout)
+
+    def test_existing_destination_symlink_is_removed_on_topup(self):
+        self.assertEqual(self.run_action().returncode, 0)
+        outside = self.root / "outside.txt"
+        outside.write_text("outside")
+        link = self.dest() / "job-a" / "stale-link"
+        link.symlink_to(outside)
+        self.assertEqual(self.run_action().returncode, 0)
+        self.assertFalse(link.is_symlink())
+        self.assertFalse(link.exists())
+
+    def test_partial_copy_failure_still_hardens_and_cleans(self):
+        self.assertEqual(self.run_action().returncode, 0)
+        (self.logs / "job-a" / "cleanup.log").write_text("cleanup\n")
+        (self.dest() / "job-a" / "cleanup.log").mkdir()
+        outside = self.root / "outside.txt"
+        outside.write_text("outside")
+        link = self.dest() / "job-a" / "stale-link"
+        link.symlink_to(outside)
+        result = self.run_action()
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("archival failed", result.stdout)
+        self.assertFalse(link.is_symlink())
+        monitor = self.dest() / "job-a" / "monitor.log"
+        self.assertEqual(monitor.stat().st_mode & 0o777, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

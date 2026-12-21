@@ -21,6 +21,30 @@ check_path() {
   return 0
 }
 
+no_overlap() {
+  # Two directories must not contain each other, in either direction.
+  local a="$1" b="$2"
+  [ "$a" != "$b" ] || return 1
+  case "$b/" in "$a"/*) return 1 ;; esac
+  case "$a/" in "$b"/*) return 1 ;; esac
+  return 0
+}
+
+mask_value() {
+  # Mask a validated, non-root value and (when different) its original form.
+  local raw="$1" normalized="$2" value escaped seen=""
+  for value in "$normalized" "$raw"; do
+    [ -n "$value" ] || continue
+    [ "$value" != "/" ] || continue
+    [ "$value" = "$seen" ] && continue
+    seen="$value"
+    escaped="${value//%/%25}"
+    escaped="${escaped//$'\r'/%0D}"
+    escaped="${escaped//$'\n'/%0A}"
+    printf '::add-mask::%s\n' "$escaped"
+  done
+}
+
 main() (
   set -euo pipefail
   umask 077
@@ -54,39 +78,46 @@ main() (
   esac
 
   dest_root="$root/$subpath"
-  if [ -n "${GITHUB_WORKSPACE:-}" ]; then
-    ws="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
-    case "$log_dir" in "$ws"|"$ws"/*) warn "log_dir must be outside GITHUB_WORKSPACE"; exit 0 ;; esac
-    case "$dest_root" in "$ws"|"$ws"/*) warn "destination must be outside GITHUB_WORKSPACE"; exit 0 ;; esac
-  fi
-  check_path "$log_dir" || { warn "log_dir has a symlinked or non-directory component"; exit 0; }
-
   run_dir="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}"
   # Parallel jobs and matrix legs share run id and attempt, so each producer gets
   # its own directory; top-ups inside one job reuse it because the runner name
   # is stable for the whole job.
   dest="$dest_root/$run_dir/${RUNNER_NAME:-${GITHUB_JOB:-manual}}"
+
+  if [ -n "${GITHUB_WORKSPACE:-}" ]; then
+    ws="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
+    no_overlap "$log_dir" "$ws" || { warn "log_dir and GITHUB_WORKSPACE must not contain each other"; exit 0; }
+    no_overlap "$dest_root" "$ws" || { warn "destination and GITHUB_WORKSPACE must not contain each other"; exit 0; }
+  fi
+  no_overlap "$log_dir" "$dest" || { warn "log_dir and destination must not overlap"; exit 0; }
+  check_path "$log_dir" || { warn "log_dir has a symlinked or non-directory component"; exit 0; }
   check_path "$dest" || { warn "destination has a symlinked or non-directory component"; exit 0; }
+
+  # Only now is the root known to be valid, so it cannot over-mask a bare "/".
+  mask_value "${PPU_CI_PRIVATE_RESULTS_ROOT}" "$root"
 
   mkdir -p -- "$dest"
   chmod 0700 "$dest"
-  cp -R -P -- "$log_dir/." "$dest/"
-  # Never archive symlinks: they would point outside private storage.
+
+  harden() {
+    # Never archive symlinks: they would point outside private storage. Runs on
+    # success and on failure, so a partial copy is still cleaned and hardened.
+    find "$dest" -type l -delete
+    find "$dest" -type d -exec chmod 0700 {} +
+    find "$dest" -type f -exec chmod 0600 {} +
+  }
+  trap 'harden || true' EXIT
+  # Existing entries from an earlier top-up must not be followed either.
   find "$dest" -type l -delete
-  find "$dest" -type d -exec chmod 0700 {} +
-  find "$dest" -type f -exec chmod 0600 {} +
+
+  cp -R -P -- "$log_dir/." "$dest/"
+  harden
   printf 'archive-logs: archived %s file(s)\n' "$(find "$dest" -type f | wc -l | tr -d ' ')"
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
     printf 'destination=%s\n' "$dest" >> "$GITHUB_OUTPUT"
   fi
 )
 
-if [ -n "${PPU_CI_PRIVATE_RESULTS_ROOT:-}" ]; then
-  _mask="${PPU_CI_PRIVATE_RESULTS_ROOT//%/%25}"
-  _mask="${_mask//$'\r'/%0D}"
-  _mask="${_mask//$'\n'/%0A}"
-  printf '::add-mask::%s\n' "$_mask"
-fi
 # Suppress main's stderr (I/O diagnostics contain local paths) and keep the
 # path-free failure warning. main runs as a plain command so errexit applies.
 main 2>/dev/null

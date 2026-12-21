@@ -13,7 +13,7 @@ inputs:
     required: true
 outputs:
   destination:
-    description: 'Full archived directory, including run id, attempt and runner name.'
+    description: 'Full archived directory. Same-job use only: masked values are dropped from job-level outputs.'
     value: ${{ steps.archive.outputs.destination }}
 runs:
   using: 'composite'

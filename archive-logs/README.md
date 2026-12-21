@@ -27,7 +27,19 @@ is masked; `subpath` is caller-chosen. Archived directories are 0700 and files 0
 The runner name keeps parallel jobs and matrix legs from overwriting each other's
 logs, while repeated archival within one job tops up the same directory. The full
 destination is also exposed as the `destination` step output. Symlinks found in
-`log_dir` are not archived, so archived content cannot point outside the store.
+`log_dir` or already present in the destination are not archived, so archived
+content cannot point outside the store, and a partially failed copy is still
+cleaned and hardened.
+
+Because the destination contains the masked results root and runner name, GitHub
+Actions drops it from **job-level** outputs (`Skip output ... may contain secret`):
+use the `destination` output only within the same job, and locate the archive on
+disk from other jobs.
+
+Public-repository callers should mask `log_dir` beforehand if its value must stay
+out of the console: it is echoed in the step environment header before this script
+runs. `log_dir` and the destination must not contain each other, and neither may
+contain `GITHUB_WORKSPACE` or be contained by it.
 
 ## Guarantees
 
